@@ -7,3 +7,6 @@ linux/*.sh text eol=lf
 linux/tests/*.sh text eol=lf
 linux/*.env text eol=lf
 docs/linux.md text eol=lf
+
+# Keep the upstream example launchers out of our GitHub source downloads.
+/docs/launchers export-ignore

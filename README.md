@@ -14,11 +14,11 @@ need testing.
 can test frame rate, rendering, and stability in the open world on your PC
 before starting a playthrough.
 
-- [Chapter 3 build](https://github.com/Ayhamster/larp-rdna1-support-layer-build/releases/tag/v1.3.1-rdna1-support-test3-chapter3) with the open-world test save
-- [No-save build](https://github.com/Ayhamster/larp-rdna1-support-layer-build/releases/tag/v1.3.1-rdna1-support-test3-no-save) for a fresh start
+- [Download the compiled Windows ZIP with the Chapter 3 save](https://github.com/Ayhamster/larp-rdna1-support-layer-build/releases/download/v1.3.1-rdna1-support-test3-chapter3-r2/larp-rdna1-support-layer-build-windows-x64-chapter-3.zip)
+- [Download the compiled Windows ZIP for a fresh start](https://github.com/Ayhamster/larp-rdna1-support-layer-build/releases/download/v1.3.1-rdna1-support-test3-no-save-r2/larp-rdna1-support-layer-build-windows-x64-no-save.zip)
 
-1. Extract the chosen ZIP into its own folder.
-2. Run **`series-s.cmd`** inside `Larp`.
+1. Extract the chosen ZIP into a new folder.
+2. Open `Larp-Chapter-3` or `Larp-No-Save` and run **`series-s.cmd`**.
 3. At the first prompt, enter the folder containing your own
    `game_scarlett_master.exe`. The launcher saves this path for later runs.
 4. In the Chapter 3 build, use **Continue** or the **Load** menu to open the

@@ -38,6 +38,7 @@ opening gameplay.
 - GPU: AMD Radeon RX 5700 XT (8 GB)
 - RAM: 16 GB DDR4-3200
 - Storage: NVMe SSD. An HDD is strongly discouraged.
+- OS: Windowss 11 26H2 (windows 10 doesnt seem to work yet linux is untested)
 
 ## Build from source
 

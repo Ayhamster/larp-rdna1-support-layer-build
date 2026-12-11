@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch makwa from kermode; keep its guard up; resume Claude after a kermode reboot
+After=network-online.target larp-sshfs.service
+
+[Service]
+ExecStart=%h/.local/bin/makwa-watch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

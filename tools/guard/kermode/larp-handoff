@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# One-time move of the larp Claude session from makwa to kermode: pulls this
+# project's transcript and memory from makwa, tells makwa's guard not to start
+# Claude there any more, and starts `claude --continue` in kermode's claude tmux.
+set -eu
+C=$HOME/larp-control; mkdir -p "$C"
+if [[ -f $C/handed-off && ${1:-} != --force ]]; then
+    echo "already handed off ($(cat "$C/handed-off")); kermode's copy is now the live one. --force to pull makwa's again."; exit 1
+fi
+mountpoint -q "$HOME/git/larp" || { echo "~/git/larp is not mounted (systemctl --user status larp-sshfs)"; exit 1; }
+P=.claude/projects/-home-carl-git-larp
+mkdir -p "$HOME/$P"
+rsync -a "makwa:$P/" "$HOME/$P/"
+ssh makwa 'mkdir -p ~/git/larp/work/guard && echo kermode > ~/git/larp/work/guard/claude-remote'
+date '+%F %T' >"$C/handed-off"
+systemctl --user start claude-tmux.service
+tmux -L claude send-keys -t claude "cd $HOME/git/larp && claude --continue --dangerously-skip-permissions" Enter
+echo "Claude started in tmux on kermode. Attach: tmux -L claude attach -t claude"
+echo "Then quit the old Claude on makwa."

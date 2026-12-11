@@ -1,0 +1,163 @@
+//! Environment-variable feature flags for GPU CPU-overhead optimizations.
+//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
+//! disable it for A/B testing without rebuilding.
+
+use std::sync::OnceLock;
+
+#[inline]
+pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = flag_on(std::env::var_os(var).as_deref());
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
+/// Whether a flag's value leaves its optimization on: unset, or anything but
+/// `0` / `off`. The value is trimmed first: `set LARP_OPT_COPY_BATCH=0 ` in a
+/// `.cmd` keeps the space, and the switch must still turn the path off.
+fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+}
+
+/// Default null views of the slot's last shape (`crate::descriptor::host` `null_default`): on unless
+/// `LARP_NULL_SHAPE=0`. A slot whose view has ended was made a null 2D view whatever its shaders read it as; a
+/// texture array, cube or 3D instruction (or a buffer load) meeting a 2D descriptor is a mismatch NVIDIA faults on
+/// (Xid 13 TEX LAYOUT) and AMD tolerates.
+pub(crate) fn null_shape() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_NULL_SHAPE").is_ok_and(|v| v.trim() != "0") || std::env::var("LARP_NULL_SHAPE").is_err();
+        tracing::info!(on, "descriptors: default null views of the slot's last view shape (LARP_NULL_SHAPE, on unless 0)");
+        on
+    })
+}
+
+/// Mesh vertex mode drawn indexed (`crate::pipeline::host` `mesh_vertex_mode`): each vertex computed once, from
+/// the index buffer the compute step writes, not once per corner. On unless `LARP_MESH_FAST_INDEXED=0`; pipelines
+/// whose pixel program reads a per-primitive value or barycentric weights keep the corner draw.
+pub(crate) fn mesh_fast_indexed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_FAST_INDEXED").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "perf: mesh vertex mode drawn indexed (LARP_MESH_FAST_INDEXED, on unless 0)");
+        on
+    })
+}
+
+/// Runs of single-record indirect mesh dispatches share one prep pass (`crate::mesh_emu::Run`):
+/// on unless `LARP_MESH_RUNS=0`.
+pub(crate) fn mesh_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_RUNS", "one prep pass a run of single-record indirect mesh dispatches")
+}
+
+/// Each dispatch of a run (`crate::mesh_emu::Run`) writes its own part of the output, so its
+/// compute step does not wait for the draw before it: on unless `LARP_MESH_REGIONS=0`.
+pub(crate) fn mesh_regions() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_REGIONS", "each mesh dispatch of a run its own part of the output")
+}
+
+/// `LARP_MESH_HOIST` (on unless `0`/`off`): a regions run of three or more draws records its
+/// dispatches into the host list before (kept open) and its draws into a new one, one wait
+/// between them (`crate::list` `split_for_mesh`): the dispatches run together, not one draw at a
+/// time.
+pub(crate) fn mesh_hoist() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_HOIST", "a mesh run's dispatches ahead of its draws, one wait")
+}
+
+/// `LARP_MESH_REGION_CHECK=1`: the count of a run's dispatches cut short because the output was
+/// full (`crate::mesh_emu` regions) is read back at each run's end and logged when it grows.
+pub(crate) fn mesh_region_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_REGION_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Mesh vertex mode (`crate::pipeline::host` `mesh_emulation`): off unless `LARP_MESH_FAST=1`.
+pub(crate) fn mesh_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_FAST").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "perf: mesh vertex mode, the mesh program as the vertex program of its draw (LARP_MESH_FAST, off unless 1)");
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn fast_heap_tables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
+}
+
+#[inline]
+pub(crate) fn opt_copy_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+}
+
+#[inline]
+pub(crate) fn opt_view_mirror() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
+}
+
+#[inline]
+pub(crate) fn opt_list_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+}
+
+#[inline]
+pub(crate) fn opt_release_held() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_RELEASE_HELD",
+        "non-blocking release_held + bounded COM reaper",
+    )
+}
+
+/// Whether to install the title's native fence wait detour on supported builds.
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_FENCE_WAIT", "title fence wait")
+}
+
+#[inline]
+pub(crate) fn opt_skip_untouched_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+        "skip submitting untouched title command lists",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flag_on;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn unset_or_other_values_leave_the_optimization_on() {
+        assert!(flag_on(None));
+        assert!(flag_on(Some(OsStr::new("1"))));
+        assert!(flag_on(Some(OsStr::new("on"))));
+        assert!(flag_on(Some(OsStr::new(""))));
+    }
+
+    #[test]
+    fn zero_or_off_turn_it_off_even_with_spaces() {
+        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
+            assert!(
+                !flag_on(Some(OsStr::new(v))),
+                "{v:?} should turn the flag off"
+            );
+        }
+    }
+}

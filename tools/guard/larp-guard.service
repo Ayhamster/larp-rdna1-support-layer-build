@@ -1,0 +1,13 @@
+[Unit]
+Description=larp guard: GPU reset / compositor crash recovery, keeps Claude running
+After=default.target
+
+[Service]
+ExecStart=%h/git/larp/src/tools/guard/larp-guard run
+Restart=always
+RestartSec=3
+# tmux and the game live in their own units; only this script is ours.
+KillMode=process
+
+[Install]
+WantedBy=default.target

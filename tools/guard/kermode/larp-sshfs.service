@@ -1,0 +1,14 @@
+[Unit]
+Description=makwa's larp tree, live over sshfs at ~/git/larp (not a copy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStartPre=-/usr/bin/fusermount3 -uz %h/git/larp
+ExecStart=/usr/bin/sshfs -f makwa:/home/carl/git/larp %h/git/larp -o reconnect,ServerAliveInterval=5,ServerAliveCountMax=3,ControlMaster=no,ConnectTimeout=5,idmap=user,Ciphers=aes128-gcm@openssh.com
+ExecStop=/usr/bin/fusermount3 -uz %h/git/larp
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

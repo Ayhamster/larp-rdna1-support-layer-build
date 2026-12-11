@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# larp-guard: keeps makwa usable and Claude working through GPU resets and
+# compositor crashes. Runs as a systemd user service (lingering is on, so it
+# lives outside the graphical session and survives Hyprland dying).
+#
+# Each pass (every 5 s):
+#   1. GPU reset in the kernel log  -> stop the game, pause the bench queue,
+#      record the event, mark "resume needed".
+#   2. Hyprland running in safe mode (start-hyprland's watchdog restarted it
+#      after a crash) -> end that session; SDDM's autologin with Relogin=true
+#      logs back into a normal one.
+#   3. No user Hyprland session for too long within 20 min of a crash (stuck
+#      at the greeter, or the display is dead) -> reboot (rate limited; a
+#      plain logout never reboots). Autologin brings the session
+#      back after boot; this service and the Claude tmux session start at boot.
+#   4. Claude not running and "resume needed" -> start `claude --continue` in
+#      the tmux server `claude` (a user service, not inside Hyprland).
+#   5. A user Hyprland session with no terminal attached to that tmux ->
+#      open one (once per Hyprland instance).
+#
+# State and log: $LARP_WORK/guard/ (guard.log, events.tsv, resume-needed,
+# last-reboot). `larp-guard status` prints a summary.
+set -u
+
+LARP=${LARP:-/home/carl/git/larp}
+STATE=$LARP/work/guard
+BENCH=$LARP/work/bench
+LOG=$STATE/guard.log
+EVENTS=$STATE/events.tsv
+TMUX_SOCK=claude
+TMUX_SESSION=claude
+NO_SESSION_REBOOT_S=${NO_SESSION_REBOOT_S:-300}  # no user Hyprland for this long -> reboot
+REBOOT_MIN_GAP_S=${REBOOT_MIN_GAP_S:-1800}        # at most one reboot per 30 min
+PERMISSION_MODE=${PERMISSION_MODE:-auto}
+RESUME_PROMPT="You were restarted by larp-guard after: %s. Read $STATE/events.tsv and the tail of $LOG, check the bench (src/tools/bench/bench.py status; the queue is paused by $BENCH/pause), find what caused it, then continue the task. Do not run unproven GPU/driver paths on the display GPU."
+
+mkdir -p "$STATE"
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG"; }
+event() {  # kind detail
+    printf '%s\t%s\t%s\n' "$(date +%s)" "$1" "$2" >>"$EVENTS"
+    log "EVENT $1: $2"
+    if [[ -f $BENCH/bench.db ]]; then
+        python3 - "$BENCH/bench.db" "$1" "$2" <<'EOF' 2>>"$LOG"
+import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1], timeout=10)
+c.execute("CREATE TABLE IF NOT EXISTS events(t REAL, kind TEXT, detail TEXT)")
+c.execute("INSERT INTO events VALUES(?,?,?)", (time.time(), sys.argv[2], sys.argv[3]))
+c.commit()
+EOF
+    fi
+}
+
+user_hyprland_pids() { pgrep -u "$(id -u)" -x Hyprland; }
+in_safe_mode() {  # pid
+    tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null | grep -qi 'safe'
+}
+hypr_env() {  # exports the env to talk to the user's newest Hyprland
+    local sig
+    sig=$(ls -t "$XDG_RUNTIME_DIR/hypr" 2>/dev/null | head -1)
+    [[ -n $sig ]] || return 1
+    export HYPRLAND_INSTANCE_SIGNATURE=$sig
+    export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}
+    for s in "$XDG_RUNTIME_DIR"/wayland-*; do
+        [[ -S $s ]] && { WAYLAND_DISPLAY=$(basename "$s"); break; }
+    done
+}
+
+claude_running() { pgrep -u "$(id -u)" -x claude >/dev/null; }
+tmux_c() { tmux -L "$TMUX_SOCK" "$@"; }
+ensure_tmux() {
+    tmux_c has-session -t "$TMUX_SESSION" 2>/dev/null && return 0
+    # Its own unit, so the server is not in this service's cgroup.
+    systemctl --user start claude-tmux.service
+    sleep 1
+    log "started claude-tmux.service"
+}
+start_claude() {  # reason
+    ensure_tmux
+    local prompt
+    printf -v prompt "$RESUME_PROMPT" "$1"
+    tmux_c send-keys -t "$TMUX_SESSION" "cd $LARP && claude --continue --permission-mode $PERMISSION_MODE $(printf '%q' "$prompt")" Enter
+    log "started claude --continue in tmux ($1)"
+}
+
+stop_game() {
+    pkill -INT -u "$(id -u)" -f 'bin-[a-z]*/larp\.exe' 2>/dev/null
+    sleep 3
+    pkill -KILL -u "$(id -u)" -f 'bin-[a-z]*/larp\.exe' 2>/dev/null
+}
+
+reboot_now() {  # reason
+    local now last
+    now=$(date +%s)
+    last=$(cat "$STATE/last-reboot" 2>/dev/null || echo 0)
+    if (( now - last < REBOOT_MIN_GAP_S )); then
+        log "would reboot ($1) but last reboot was $((now - last)) s ago; holding"
+        return
+    fi
+    echo "$now" >"$STATE/last-reboot"
+    touch "$STATE/resume-needed"
+    echo "reboot: $1" >"$STATE/resume-reason"
+    event reboot "$1"
+    sync
+    systemctl reboot || loginctl reboot || log "reboot refused (polkit rule installed? see install.sh)"
+}
+
+status() {
+    echo "guard: $(systemctl --user is-active larp-guard)  tmux: $(tmux_c has-session -t $TMUX_SESSION 2>/dev/null && echo up || echo down)  claude: $(claude_running && echo running || echo not running)"
+    echo "hyprland (user): $(user_hyprland_pids | tr '\n' ' ')"
+    [[ -f $BENCH/pause ]] && echo "bench queue PAUSED: $(cat "$BENCH/pause")"
+    [[ -f $STATE/claude-remote ]] && echo "claude runs on: $(cat "$STATE/claude-remote") (not restarted here)"
+    [[ -f $STATE/resume-needed ]] && echo "resume needed: $(cat "$STATE/resume-reason" 2>/dev/null)"
+    echo "recent events:"; tail -5 "$EVENTS" 2>/dev/null | while IFS=$'\t' read -r t k d; do echo "  $(date -d @"$t" '+%F %T') $k: $d"; done
+    echo "log:"; tail -5 "$LOG" 2>/dev/null | sed 's/^/  /'
+}
+
+run() {
+    log "guard up (pid $$)"
+    local since no_session_since="" attached_for="" boot_seen
+    since=$(date '+%F %T')
+    # After a boot this service starts early: resume Claude if a reboot was ours
+    # or if Claude simply is not running (it was killed with the old session).
+    if [[ ! -f $STATE/claude-remote && -f $STATE/resume-needed ]] && ! claude_running; then
+        start_claude "$(cat "$STATE/resume-reason" 2>/dev/null || echo restart)"
+        rm -f "$STATE/resume-needed"
+    fi
+    while true; do
+        # 1. GPU resets since the last pass.
+        local now k
+        now=$(date '+%F %T')
+        k=$(journalctl -k -q --since "$since" --until "$now" 2>/dev/null |
+            grep -E 'GPU reset begin|GPU reset\([0-9]+\) (succeeded|failed)|device wedged|ring [a-z_0-9.]+ timeout|GPU recovery failed')
+        since=$now
+        if [[ -n $k ]]; then
+            local failed=""
+            grep -qE 'failed' <<<"$k" && failed=1
+            event gpu_reset "$(tr '\n' '|' <<<"$k" | cut -c1-600)"
+            stop_game
+            echo "gpu reset at $now; see $EVENTS" >"$BENCH/pause"
+            touch "$STATE/resume-needed"
+            echo "GPU reset at $now${failed:+ (recovery FAILED)}" >"$STATE/resume-reason"
+            [[ -n $failed ]] && reboot_now "amdgpu recovery failed"
+        fi
+
+        # 2/3. The user's Hyprland session.
+        local pids p safe=""
+        pids=$(user_hyprland_pids)
+        for p in $pids; do in_safe_mode "$p" && safe=$p; done
+        if [[ -n $safe ]]; then
+            event safe_mode "Hyprland $safe in safe mode; ending the session for a clean relogin"
+            hypr_env && hyprctl dispatch exit >/dev/null 2>&1 || kill -TERM "$safe"
+            sleep 10
+        fi
+        # Only a crash makes a missing session worth a reboot; a logout is not one.
+        local recent_crash=""
+        [[ -f $EVENTS ]] && awk -F'\t' -v t="$(( $(date +%s) - 1200 ))" '$1 >= t && ($2 == "gpu_reset" || $2 == "safe_mode")' "$EVENTS" | grep -q . && recent_crash=1
+        if [[ -z $pids && -n $recent_crash ]]; then
+            [[ -z $no_session_since ]] && { no_session_since=$(date +%s); log "no user Hyprland session"; }
+            if (( $(date +%s) - no_session_since >= NO_SESSION_REBOOT_S )); then
+                reboot_now "no user Hyprland session for $NO_SESSION_REBOOT_S s (greeter or dead display)"
+                no_session_since=$(date +%s)
+            fi
+        else
+            [[ -n $no_session_since ]] && log "user Hyprland back"
+            no_session_since=""
+        fi
+
+        # 4. Claude (not when it runs on another machine: $STATE/claude-remote).
+        if [[ ! -f $STATE/claude-remote && -f $STATE/resume-needed ]] && ! claude_running; then
+            start_claude "$(cat "$STATE/resume-reason" 2>/dev/null || echo crash)"
+            rm -f "$STATE/resume-needed"
+        fi
+
+        # 5. A terminal on the Claude tmux, once per Hyprland instance.
+        if [[ ! -f $STATE/claude-remote && -n $pids && -z $safe ]] && tmux_c has-session -t "$TMUX_SESSION" 2>/dev/null &&
+            [[ -z $(tmux_c list-clients -t "$TMUX_SESSION" 2>/dev/null) ]] && hypr_env; then
+            if [[ $attached_for != "$HYPRLAND_INSTANCE_SIGNATURE" ]]; then
+                attached_for=$HYPRLAND_INSTANCE_SIGNATURE
+                hyprctl dispatch exec "alacritty --title claude -e tmux -L $TMUX_SOCK attach -t $TMUX_SESSION" >/dev/null 2>&1 &&
+                    log "opened a terminal on the claude tmux"
+            fi
+        fi
+        sleep 5
+    done
+}
+
+case "${1:-run}" in
+    run) run ;;
+    status) status ;;
+    adopt)  # move Claude into the guarded tmux now (the caller then exits its own claude)
+        touch "$STATE/resume-needed"; echo "adopted into tmux" >"$STATE/resume-reason"
+        ensure_tmux; echo "tmux ready; exit the current claude and the guard starts it in tmux within 5 s" ;;
+    unpause) rm -f "$BENCH/pause"; echo "bench queue resumed" ;;
+    *) echo "usage: larp-guard [run|status|adopt|unpause]"; exit 2 ;;
+esac

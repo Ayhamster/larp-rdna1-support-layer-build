@@ -1,0 +1,13 @@
+[Unit]
+Description=tmux server holding the Claude Code session (outside the graphical session)
+
+[Service]
+Type=forking
+WorkingDirectory=%h/git/larp
+ExecStart=/usr/bin/tmux -L claude new-session -d -s claude -x 220 -y 60
+ExecStartPost=/usr/bin/tmux -L claude set-option -g history-limit 200000
+ExecStop=/usr/bin/tmux -L claude kill-server
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

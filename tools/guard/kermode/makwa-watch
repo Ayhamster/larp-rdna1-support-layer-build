@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# makwa-watch (kermode): every 10 s checks makwa over the LAN (Tailscale as a
+# fallback): reachable, larp-guard active, user Hyprland session. Restarts the
+# guard if it is down. Logs to ~/larp-control/watch.log; status in status.json.
+# At start (e.g. after kermode boots) it resumes Claude in the claude tmux if
+# Claude ran here (~/larp-control/handed-off) and is not running.
+set -u
+C=$HOME/larp-control; LOG=$C/watch.log; mkdir -p "$C"
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG"; }
+s() { ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no "$@"; }
+resume() {
+    [[ -f $C/handed-off ]] || return
+    pgrep -u "$(id -u)" -x claude >/dev/null && return
+    systemctl --user start claude-tmux.service; sleep 1
+    for i in $(seq 30); do mountpoint -q "$HOME/git/larp" && break; sleep 2; done
+    tmux -L claude send-keys -t claude "cd $HOME/git/larp && claude --continue --dangerously-skip-permissions 'Resumed on kermode after a restart ($1). Check makwa: ssh makwa larp-guard status; then continue the task.'" Enter
+    log "resumed claude ($1)"
+}
+log "makwa-watch up"
+resume "kermode boot or watcher restart"
+down_since=""
+while true; do
+    route=makwa; ok=""
+    if s makwa true 2>/dev/null; then ok=1; elif s makwa-ts true 2>/dev/null; then ok=1; route=makwa-ts; fi
+    if [[ -n $ok ]]; then
+        [[ -n $down_since ]] && log "makwa back after $(( $(date +%s) - down_since )) s (via $route)"
+        down_since=""
+        st=$(s $route 'echo "guard=$(systemctl --user is-active larp-guard) bench=$(systemctl --user is-active larp-bench) hypr=$(pgrep -u carl -x Hyprland | head -1) up=$(cut -d. -f1 /proc/uptime)"' 2>/dev/null)
+        if [[ $st == *"guard=inactive"* || $st == *"guard=failed"* ]]; then
+            s $route 'systemctl --user restart larp-guard' && log "restarted makwa's larp-guard"
+        fi
+        printf '{"t":%s,"reachable":true,"route":"%s","state":"%s"}\n' "$(date +%s)" "$route" "$st" >"$C/status.json"
+    else
+        [[ -z $down_since ]] && { down_since=$(date +%s); log "makwa unreachable over ssh (ping: $(ping -c1 -W2 192.168.1.86 >/dev/null && echo up || echo down))"; }
+        printf '{"t":%s,"reachable":false,"down_for":%s}\n' "$(date +%s)" "$(( $(date +%s) - down_since ))" >"$C/status.json"
+    fi
+    sleep 10
+done

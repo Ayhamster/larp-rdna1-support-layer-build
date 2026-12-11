@@ -1,0 +1,14 @@
+# systemd --user unit for the bench daemon: tools/bench/install.sh links it.
+[Unit]
+Description=larp bench daemon (queued runs, watchers, bench.db)
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/git/larp/src/tools/bench/bench.py daemon
+Restart=always
+RestartSec=5
+# The display and audio of the logged-in session (install.sh imports them into the user manager).
+PassEnvironment=DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS XDG_SESSION_TYPE
+
+[Install]
+WantedBy=graphical-session.target

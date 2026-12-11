@@ -8,6 +8,11 @@ deep shadows, safer texture clears, and faster warm pipeline checks.
 unverified.** Testing so far covers selected Chapter 3 gameplay on an RX
 5700 XT. Later missions, cutscene transitions, and long sessions still need
 testing.
+driving in city reaches around 20-25fps with no frame gen. prison gameplay hits 30fps. light sources still flicker in opening gameplay. test build:
+CPU: R5 3600
+GPU: rx 5700 xt 8gb
+RAM: 16gb ddr4 3200mhz
+Storage: NVME SSD(HDD highly discouraged)
 
 ## Install
 

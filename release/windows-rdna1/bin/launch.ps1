@@ -1,6 +1,6 @@
 # Starts LARP from series-s.cmd. The first run asks where the game is installed.
 # The game path, options, saves, shader cache and logs stay in this Larp folder.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Chapter3, [string]$GameDir)
+param([switch]$Intro, [switch]$SeriesS, [string]$GameDir)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -20,7 +20,7 @@ if (-not $title -or -not (Test-Path -LiteralPath $title -PathType Leaf)) {
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = '60'; stream_budget = 'default'; save_profile = 'default' }
+$opt = @{ frame_rate = '60'; stream_budget = 'default' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -37,11 +37,6 @@ if ($opt['frame_rate'] -notin '30', '40', '60') {
 if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
     throw "${ini}: stream_budget is default or a number of MB (as 2000), not $($opt['stream_budget'])"
 }
-
-if ($opt['save_profile'] -notin 'default', 'chapter3') {
-    throw "${ini}: save_profile is default or chapter3, not $($opt['save_profile'])"
-}
-$useChapter3 = $Chapter3 -or $opt['save_profile'] -eq 'chapter3'
 
 # Only these switches: none taken over from the shell this is started in.
 Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
@@ -63,11 +58,7 @@ if ($SeriesS) {
     }
 }
 $env:LARP_CACHE_DIR = Join-Path $here 'cache'
-$dataFolder = if ($useChapter3) { 'data-chapter3-full-house' } else { 'data' }
-$env:LARP_DATA_DIR = Join-Path $here $dataFolder
-if ($useChapter3 -and -not (Test-Path -LiteralPath (Join-Path $env:LARP_DATA_DIR '7952987A\saves') -PathType Container)) {
-    throw 'The Chapter 3 profile is missing its save. Extract the Chapter 3 ZIP again or set save_profile = default in options.ini.'
-}
+$env:LARP_DATA_DIR = Join-Path $here 'data'
 $env:LARP_FRAME_RATE = $opt['frame_rate']
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
 $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
@@ -80,7 +71,7 @@ $env:LARP_TRAINER = '1'
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
-$logName = if ($useChapter3) { 'play-chapter3' } else { 'play' }
+$logName = 'play'
 $log = Join-Path $logs "$logName.log"
 if (Test-Path -LiteralPath $log -PathType Leaf) {
     Copy-Item -LiteralPath $log -Destination (Join-Path $logs "$logName.previous.log") -Force

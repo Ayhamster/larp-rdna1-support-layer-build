@@ -10,23 +10,17 @@ need testing.
 
 ## Download and install
 
-**Try the Chapter 3 build first.** It starts from a save after Full House so you
-can test frame rate, rendering, and stability in the open world on your PC
-before starting a playthrough.
+[Download the Windows x64 support layer](https://github.com/Ayhamster/larp-rdna1-support-layer-build/releases/download/v1.3.1-rdna1-support-test3-clean/larp-rdna1-support-layer-build-windows-x64-no-save.zip)
 
-- [Download the compiled Windows ZIP with the Chapter 3 save](https://github.com/Ayhamster/larp-rdna1-support-layer-build/releases/download/v1.3.1-rdna1-support-test3-chapter3-r2/larp-rdna1-support-layer-build-windows-x64-chapter-3.zip)
-- [Download the compiled Windows ZIP for a fresh start](https://github.com/Ayhamster/larp-rdna1-support-layer-build/releases/download/v1.3.1-rdna1-support-test3-no-save-r2/larp-rdna1-support-layer-build-windows-x64-no-save.zip)
-
-1. Extract the chosen ZIP into a new folder.
-2. Open `Larp-Chapter-3` or `Larp-No-Save` and run **`series-s.cmd`**.
+1. Extract the ZIP into a new folder.
+2. Open `Larp-No-Save` and run **`series-s.cmd`**.
 3. At the first prompt, enter the folder containing your own
-   `game_scarlett_master.exe`. The launcher saves this path for later runs.
-4. In the Chapter 3 build, use **Continue** or the **Load** menu to open the
-   included save. Frame generation is available in **F10 → Picture**.
+   `game_scarlett_master.exe`. The launcher remembers the folder.
+4. Adjust frame generation under **F10 → Picture**.
 
-Both ZIPs include the compiled layer, the AMD FidelityFX and D3D12 runtimes,
-and the shader replacements. They use your own game files. The first start
-may spend time compiling pipelines. Keep the `cache` folder for later starts.
+The ZIP includes the compiled layer, AMD FidelityFX, D3D12 runtimes
+and shader replacements. The first launch may take time to compile
+pipelines. Keep the `cache` folder for later starts.
 
 ## Reported test results
 
@@ -38,7 +32,7 @@ opening gameplay.
 - GPU: AMD Radeon RX 5700 XT (8 GB)
 - RAM: 16 GB DDR4-3200
 - Storage: NVMe SSD. An HDD is strongly discouraged.
-- OS: Windowss 11 26H2 (windows 10 doesnt seem to work yet linux is untested)
+- OS: Windows 11 26H2. Windows 10 has reported issues. Linux is untested.
 
 ## Build from source
 
@@ -58,7 +52,5 @@ sources are in `release/windows-rdna1`.
   [VIctory](https://github.com/Marvisak/VIctory) provided the underlying
   compatibility layer. The [upstream README](README.upstream.md) and
   [third-party notices](THIRD-PARTY.md) preserve the original credits.
-- **WEBCHIK** created the [Chapter 3 test save](https://vgtimes.com/games/gta-6/files/101373-chapter-3-after-the-full-house-mission-xbox-victory.html),
-  shared on VGTimes by **STR1KE**.
 
 This project is licensed under [GPL-3.0-or-later](LICENSE).

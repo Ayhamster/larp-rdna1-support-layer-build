@@ -519,6 +519,8 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 /// What a drain puts on the queue for the handles (`Host::texture_send`),
 /// in the order queued.
 pub(crate) enum Op {
+    /// A streamed mip converted on the graphics queue before its texture copy.
+    GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: Box<crate::detile_gpu::Prepared> },
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
     Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
@@ -1074,14 +1076,14 @@ pub fn landed(into: Destination, ok: bool) {
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), Purpose::Stream, true);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), Purpose::Stream, kept_check());
             (id, d, shape, new, origin)
         }
     };
@@ -1110,8 +1112,8 @@ pub fn landed(into: Destination, ok: bool) {
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
-        if let Some(upload) = d.upload {
-            queue([upload]);
+        if d.upload.is_some() || !d.gpu.is_empty() {
+            queue(d.gpu.into_iter().chain(d.upload));
         }
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
@@ -1130,8 +1132,15 @@ pub fn landed(into: Destination, ok: bool) {
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 
+#[derive(Clone, Copy)]
+enum Purpose {
+    Stream,
+    Loaded,
+}
+
 /// What a buffer's detiling made.
 struct Detiled {
+    gpu: Vec<Op>,
     upload: Option<Op>,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
@@ -1258,7 +1267,7 @@ fn relocated(
 ///
 /// `image`: the layout the range's bytes are in and the title level its
 /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
-/// The bytes detiled are counted in `count`. With `hashes`, each piece
+/// The origin determines the counter and upload requirements. With `hashes`, each piece
 /// detiled is hashed ([`Detiled::hashes`]).
 #[allow(clippy::too_many_arguments)]
 fn detile(
@@ -1269,11 +1278,20 @@ fn detile(
     bytes: &[u8],
     cpu: bool,
     image: Option<&(larp_formats::texture::Layout, u32)>,
-    count: usize,
+    purpose: Purpose,
     hashes: bool,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
+    let count = match purpose {
+        Purpose::Stream => DETILED_BYTES,
+        Purpose::Loaded => LOADED_BYTES,
+    };
+    // Whole loaded textures expose their upload mapping before submission.
+    // CPU reads and diagnostic hashes also need the exact linear bytes here.
+    let gpu = matches!(purpose, Purpose::Stream) && !cpu && !hashes
+        && larp_core::switch::performance().gpu_detile();
     let mut d = Detiled {
+        gpu: Vec::new(),
         upload: None,
         base: std::ptr::null(),
         done: Vec::new(),
@@ -1325,6 +1343,27 @@ fn detile(
             d.misplaced = true;
             continue;
         };
+        if gpu {
+            let mip = level - shift;
+            let conversion = (|| {
+                let m = &layout.mips[mip as usize];
+                if rows != m.height || f.Footprint.Depth != 1
+                    || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes)
+                {
+                    return None;
+                }
+                let (start, end) = place(layout, mip, slice);
+                let start = usize::try_from(start.checked_sub(offset)?).ok()?;
+                let end = usize::try_from(end.checked_sub(offset)?).ok()?;
+                crate::detile_gpu::prepare(layout, mip, bytes.get(start..end)?, f, n)
+            })();
+            if let Some(prepared) = conversion {
+                d.done.push((level, slice));
+                d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared: Box::new(prepared) });
+                add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows));
+                continue;
+            }
+        }
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
@@ -1357,7 +1396,7 @@ fn detile(
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, data, total, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1597,11 +1636,65 @@ struct Store {
     kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
-    going: VecDeque<(u64, u64, u64)>,
+    going: RetiringBytes,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+}
+
+/// Frame and submission counters only advance. Collapse all drops from a
+/// (submission, frame) pair and remove expired pairs from the oldest end.
+/// Previously every frame scanned and then summed all retiring textures.
+#[derive(Default)]
+struct RetiringBytes {
+    pairs: VecDeque<(u64, u64, u64)>,
+    total: u64,
+}
+
+impl RetiringBytes {
+    fn push(&mut self, started: u64, frame: u64, bytes: u64) {
+        self.total += bytes;
+        if let Some((last, at, n)) = self.pairs.back_mut()
+            && *last == started && *at == frame
+        {
+            *n += bytes;
+            return;
+        }
+        self.pairs.push_back((started, frame, bytes));
+    }
+
+    fn expire(&mut self, finished: u64, frame: u64) {
+        while let Some(&(started, at, bytes)) = self.pairs.front() {
+            if finished < started || frame.saturating_sub(at) < GOING_FRAMES {
+                break;
+            }
+            self.total -= bytes;
+            self.pairs.pop_front();
+        }
+    }
+}
+
+#[test]
+fn coalesced_retirement_tracks_every_drop_until_both_clocks_pass() {
+    let mut retiring = RetiringBytes::default();
+    let mut history = Vec::new();
+    for frame in 0u64..40 {
+        for j in 0..180 {
+            let started = frame * 3 + j / 60;
+            let bytes = 1024 * (j + 1);
+            retiring.push(started, frame, bytes);
+            history.push((started, frame, bytes));
+        }
+        let finished = (frame * 3).saturating_sub(if frame < 15 { 14 } else { 2 });
+        retiring.expire(finished, frame);
+        history.retain(|&(s, at, _)| s > finished || frame < at + GOING_FRAMES);
+        assert_eq!(retiring.total, history.iter().map(|e| e.2).sum::<u64>());
+        assert!(retiring.pairs.len() * 60 <= history.len());
+    }
+    retiring.expire(120, 44);
+    assert_eq!(retiring.total, 0);
+    assert!(retiring.pairs.is_empty());
 }
 
 impl Store {
@@ -1628,6 +1721,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES.store(self.kept_bytes, Relaxed);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1649,6 +1743,7 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES.store(self.kept_bytes, Relaxed);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1672,6 +1767,7 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        KEPT_BYTES.store(self.kept_bytes, Relaxed);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1693,7 +1789,7 @@ impl Store {
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        self.going.expire(finished, frame);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
@@ -1705,7 +1801,7 @@ impl Store {
         };
         self.limit = kept_limit(Some(f.target()), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let going = self.going.total;
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
@@ -1732,7 +1828,8 @@ impl Store {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        KEPT_BYTES.store(self.kept_bytes, Relaxed);
+        self.going.push(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -1802,16 +1899,27 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
-/// The bytes of the kept textures (`crate::hostmem`'s line), under the
-/// handles' lock.
+// Only the store writes the snapshot, under the handles' lock. Reports do
+// not need to stall a streaming worker just to read the last size.
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn kept_bytes() -> u64 {
-    with_mips(|m| m.store.kept_bytes)
+    KEPT_BYTES.load(Relaxed)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// Release enforces the ceiling immediately. The pressure check is for the
+/// first submission of a new frame only, independent of submission count.
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    if kept_bytes() == 0 || LAST.load(Relaxed) == crate::frame::current() {
+        return;
+    }
+    with_mips(|m| {
+        m.store.trim();
+        if let Some(frame) = m.store.looked {
+            LAST.store(frame, Relaxed);
+        }
+    });
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -1973,7 +2081,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, Purpose::Loaded, false);
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);

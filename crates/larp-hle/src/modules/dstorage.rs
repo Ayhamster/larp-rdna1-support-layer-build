@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -35,6 +34,8 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod scratch;
+use scratch::Scratch;
 mod stats;
 mod store;
 
@@ -477,6 +478,11 @@ struct BlockedWinner {
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
+    // Helper threads are parked until every primary is occupied and
+    // enough work has accumulated, or an urgent read is waiting.
+    primary_workers: usize,
+    busy_primaries: usize,
+    have_helpers: bool,
     destinations: destinations::Destinations,
     next_id: u64,
     /// Submission order over all queues.
@@ -579,16 +585,43 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+// VODKA's burst policy for smaller CPUs. Do not exceed the memory-tier
+// budget, multiply the four helpers used by CPU detile, or override a
+// worker count the user explicitly picked.
+fn streaming_split(workers: usize, threads: usize, tuned: bool) -> (usize, usize) {
+    if !tuned || threads > 12 {
+        (workers, 0)
+    } else {
+        let primary = workers.min(2);
+        (primary, (workers - primary).min(2))
+    }
+}
+
+fn start_workers((primary, helpers): (usize, usize), mut spawn: impl FnMut(usize, bool) -> bool) -> (usize, usize) {
+    let (mut started, mut extra) = (0, 0);
+    for i in 0..primary + helpers {
+        // Retry missing primary slots before admitting any helpers.
+        let helper = started >= primary;
+        if spawn(i, helper) {
+            if helper { extra += 1; } else { started += 1; }
+        }
+    }
+    (started, extra)
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
-    static STARTED: std::sync::Once = std::sync::Once::new();
+    static STARTED: OnceLock<bool> = OnceLock::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
+                    primary_workers: 0,
+                    busy_primaries: 0,
+                    have_helpers: false,
                     destinations: Default::default(),
                     next_id: 0,
                     next_seq: 0,
@@ -605,7 +638,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
         })
         .as_ref()?;
-    STARTED.call_once(|| {
+    let running = STARTED.get_or_init(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let ram_capped = dstorage_workers_for(total_ram_gib(), parallelism);
         let default_workers = if larp_gpu::host_is_uma() {
@@ -613,25 +646,28 @@ fn scheduler() -> Option<&'static Scheduler> {
         } else {
             ram_capped
         };
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+        let explicit = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
-        let started = (0..workers)
-            .filter(|i| {
-                std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
-                    .is_ok()
-            })
-            .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+            .map(|n| n.clamp(1, 64));
+        let tuned = explicit.is_none() && larp_core::switch::performance().reduced_workers();
+        let split = streaming_split(explicit.unwrap_or(default_workers), parallelism, tuned);
+        // Publish the final counts before the first worker polls a lane.
+        let mut lanes = scheduler.lock();
+        let (primary, helpers) = start_workers(split, |i, helper| {
+            let name = if helper { format!("dstorage burst {i}") } else { format!("dstorage {i}") };
+            std::thread::Builder::new().name(name).spawn(move || work(scheduler, helper)).is_ok()
+        });
+        lanes.primary_workers = primary;
+        lanes.have_helpers = helpers != 0;
+        drop(lanes);
+        tracing::info!(primary, helpers, "dstorage: streaming workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
+        primary != 0
     });
-    Some(scheduler)
+    running.then_some(scheduler)
 }
 
 impl Scheduler {
@@ -644,6 +680,20 @@ impl Scheduler {
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
+    if larp_core::switch::performance().enabled() {
+        // No queue, staging or file locks. A busy machine that cannot start
+        // another worker keeps the scalar implementation.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = std::thread::Builder::new().name("texture cpu check".into()).spawn(|| {
+                if let Ok(tables) = bcpack_tables() {
+                    tables.tune(|bc, scalar_ns, simd_ns, accelerated| {
+                        tracing::info!(bc, scalar_ns, simd_ns, accelerated, "dstorage: 64 KiB decoder selection");
+                    });
+                }
+            });
+        });
+    }
 }
 
 /// Requests waiting for a worker and running, over every queue.
@@ -660,7 +710,7 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, helper: bool) {
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
     unsafe {
@@ -671,7 +721,7 @@ fn work(scheduler: &'static Scheduler) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(mut job) = lanes.start_for(helper, &scheduler.work) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -698,6 +748,9 @@ fn work(scheduler: &'static Scheduler) {
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
+        if !helper {
+            lanes.busy_primaries -= 1;
+        }
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
@@ -707,6 +760,34 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
+    fn burst_needed(&self) -> bool {
+        if !self.have_helpers || self.busy_primaries < self.primary_workers {
+            return false;
+        }
+        let threshold = (self.primary_workers * 2).max(4);
+        let mut waiting = 0;
+        self.lanes.values().any(|lane| {
+            waiting += lane.reads.len();
+            waiting >= threshold || (lane.class >= 2 && !lane.reads.is_empty())
+        })
+    }
+
+    fn start_for(&mut self, helper: bool, work: &Condvar) -> Option<Job> {
+        if helper && !self.burst_needed() {
+            return None;
+        }
+        let job = self.start()?;
+        if !helper {
+            self.busy_primaries += 1;
+            // A helper may have woken first on submit, seen an idle
+            // primary, and gone back to sleep before this last start.
+            if self.burst_needed() {
+                work.notify_all();
+            }
+        }
+        Some(job)
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
@@ -1241,7 +1322,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
+            let mut data = read_buffer(size).map_err(|hr| fail(hr, "allocating read buffer"))?;
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
@@ -1314,15 +1395,36 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+enum SourceBytes<'a> {
+    Memory(&'a [u8]),
+    Buffered(Scratch),
+}
+
+impl std::ops::Deref for SourceBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Memory(bytes) => bytes,
+            Self::Buffered(buf) => buf,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let size = request.intermediate_size as usize;
+        let mut packed = if larp_core::switch::performance().enabled() {
+            Scratch::intermediate(size)
+        } else {
+            Scratch::temporary(size)
+        }.map_err(|_| fail(request, E_OUTOFMEMORY, "allocating the inflate buffer"))?;
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Buffered(packed));
     }
     Ok(source)
 }
@@ -1410,22 +1512,34 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 
 /// The tables larp ships with.
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    let fast = larp_core::switch::performance().enabled();
+    tracing::info!(adaptive = fast, "dstorage: BCPack decoder");
+    (if fast { Tables::adaptive() } else { Tables::baseline() })
+        .map_err(|e| format!("the built-in BCPack tables: {e}"))
+}
+
+fn read_buffer(size: usize) -> Result<Scratch, HRESULT> {
+    let buffer = if larp_core::switch::performance().enabled() {
+        Scratch::read(size)
+    } else {
+        Scratch::temporary(size)
+    };
+    buffer.map_err(|_| E_OUTOFMEMORY)
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<SourceBytes<'_>, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Memory(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = read_buffer(size)?;
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(SourceBytes::Buffered(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1757,6 +1871,9 @@ mod queue_tests {
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
             lanes: HashMap::new(),
+            primary_workers: 0,
+            busy_primaries: 0,
+            have_helpers: false,
             destinations: Default::default(),
             next_id: 0,
             next_seq: 0,
@@ -1887,6 +2004,44 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(test_req(source_size, 0), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn load_spikes_do_not_oversubscribe_the_six_core_preset() {
+        assert_eq!(streaming_split(4, 12, true), (2, 2));
+        assert_eq!(streaming_split(1, 4, true), (1, 0));
+        assert_eq!(streaming_split(6, 12, false), (6, 0));
+        assert_eq!(streaming_split(8, 16, true), (8, 0));
+        assert_eq!(start_workers((2, 2), |_, _| false), (0, 0));
+        let mut flags = Vec::new();
+        assert_eq!(start_workers((2, 2), |i, helper| {
+            flags.push(helper);
+            i != 0
+        }), (2, 1));
+        assert_eq!(flags, [false, false, false, true]);
+    }
+
+    #[test]
+    fn helpers_wait_for_a_backlog_or_an_urgent_read() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.primary_workers = 2;
+        lanes.have_helpers = true;
+        lanes.lanes.insert(1, Lane::new(0, 32));
+        lanes.lanes.insert(2, Lane::new(1, 32));
+        let work = Condvar::new();
+        for _ in 0..6 { push_read(&mut lanes, 1, 128); }
+        assert!(lanes.start_for(true, &work).is_none());
+        assert!(lanes.start_for(false, &work).is_some());
+        assert!(lanes.start_for(true, &work).is_none());
+        assert!(lanes.start_for(false, &work).is_some());
+        assert!(lanes.start_for(true, &work).is_some());
+        assert_eq!(lanes.busy_primaries, 2);
+        assert!(lanes.start_for(true, &work).is_none());
+        push_read(&mut lanes, 2, 256);
+        assert!(lanes.burst_needed());
+        assert!(lanes.start_for(true, &work).is_some());
+        lanes.busy_primaries -= 1;
+        assert!(!lanes.burst_needed());
     }
 
     #[test]

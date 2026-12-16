@@ -87,6 +87,10 @@
 //! slots all handed out), and one that does not match is refused and said
 //! loudly ([`breach`]).
 
+mod pressure;
+#[cfg(test)]
+mod alloc_tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -232,7 +236,12 @@ fn lower_budget() {
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
+    let automatic = asked == 0;
+    let tuned = larp_core::switch::performance() == larp_core::switch::Performance::Balanced
+        && crate::ambient::on_amd_without_dxr();
+    pressure::enable(tuned);
+    let adaptive = pressure::eligible(tuned, automatic, physical, process);
+    let asked = if adaptive { pressure::TARGET } else { auto_stream_budget(asked, process, physical) };
     if asked == 0 {
         return;
     }
@@ -263,6 +272,9 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     BUDGET_FROM.store(from, Relaxed);
+    if adaptive {
+        pressure::arm(own.min(ARENA[1].load(Relaxed) as u64));
+    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
@@ -307,10 +319,10 @@ fn title() -> &'static Title {
 }
 
 /// The title's lock, held while this lives.
-struct Locked(&'static Title);
+struct Locked<'a>(&'a Title);
 
-impl Locked {
-    fn take() -> Locked {
+impl Locked<'_> {
+    fn take() -> Locked<'static> {
         let t = title();
         // SAFETY: the title's lock function on its lock, as its pager calls it.
         let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
@@ -319,7 +331,7 @@ impl Locked {
     }
 }
 
-impl Drop for Locked {
+impl Drop for Locked<'_> {
     fn drop(&mut self) {
         // SAFETY: as above.
         let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
@@ -327,7 +339,7 @@ impl Drop for Locked {
     }
 }
 
-impl Locked {
+impl Locked<'_> {
     fn used(&self) -> u64 {
         // SAFETY: the title's counter, eight bytes in its image; written
         // under the lock this holds.
@@ -715,7 +727,8 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        if t.used() == t.budget() {
+        if t.budget().saturating_sub(t.used()) < PAGE as u64 {
+            t.starve();
             refuse(REFUSED_BUDGET, asked);
             return None;
         }
@@ -820,40 +833,63 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let t = Locked::take();
+    let balanced = pressure::enabled();
+    if balanced { pressure::apply(&t); }
+    // SAFETY: the caller supplies this map, the title lock protects the allocator.
+    let result = unsafe { alloc_map_impl(&t, map, balanced, state) };
+    drop(t);
+    // Never yield with either the title lock or the allocator lock held.
+    if balanced { pressure::completed(result); }
+    result
+}
+
+// Keep the global state lock out of the early refusal path. A guard
+// supplier also lets the tests use their own arena and counters.
+unsafe fn alloc_map_impl<'a>(
+    t: &Locked, map: *mut u8, balanced: bool,
+    acquire: impl FnOnce() -> std::sync::MutexGuard<'a, Option<State>>,
+) -> bool {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
-    // The title's estimate before any hand-out: blocks by their 64 KiB, the
-    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
-    // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u32, 0u64);
+    // A conservative estimate wrongly rejects a slot when the pool is
+    // full but the right CPU/GPU page still has room. In balanced mode
+    // reserve all whole blocks first and charge each new small page only
+    // if it really needs to be allocated. See VODKA bd9b7c28, pager.rs.
+    let (mut slots, mut blocks) = (0u64, 0u64);
     for i in 0..count {
-        let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+        let bytes = size(i);
+        if bytes < BIG {
+            if !balanced { slots += bytes.next_multiple_of(SLOT as u64); }
+        } else if let Some(sum) = bytes.checked_next_multiple_of(PAGE as u64).and_then(|b| blocks.checked_add(b)) {
+            blocks = sum;
         } else {
-            blocks = blocks.wrapping_add(round64k(s));
+            t.starve();
+            refuse(REFUSED_BUDGET, bytes);
+            return false;
         }
     }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    let total = blocks.saturating_add(slots.next_multiple_of(PAGE as u64));
+    let used = t.used();
+    if total > t.budget().saturating_sub(used) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return false;
     }
-    let mut g = state();
+    let mut g = acquire();
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
+    if balanced { t.set_used(used + blocks); }
     let mut done = 0;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu)
+            st.slots(t, slots_for(s), gpu)
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -870,12 +906,15 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
+        // All small-page charges have been undone, including separate
+        // CPU/GPU pages. Drop the whole reservation, even untried blocks.
+        if balanced { t.set_used(used); }
         add(REFUSED_MAPS, 1);
         return false;
     }
@@ -883,7 +922,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let s = size(i);
         let gpu = i >= virtuals;
         if s >= BIG {
-            t.set_used(t.used().wrapping_add(round64k(s)));
+            if !balanced { t.set_used(t.used().wrapping_add(round64k(s))); }
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
@@ -955,6 +994,9 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    drop(g);
+    drop(t);
+    if pressure::enabled() { pressure::freed(); }
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1225,6 +1267,7 @@ pub(crate) fn line(frames: f64) {
         room: n[REFUSED_ROOM],
         room_bytes: n[REFUSED_ROOM_BYTES],
     };
+    pressure::sample(refused.budget);
     let said = if must_note(refused, REFUSALS_HELD.load(Relaxed)) {
         let mut r = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
         let said = r.note(std::time::Instant::now(), refused);

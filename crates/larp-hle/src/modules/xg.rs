@@ -433,9 +433,11 @@ extern "system" fn copy_from(
             std::slice::from_raw_parts_mut(linear, a.linear),
         )
     };
-    let r = a
-        .layout
-        .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
+    let r = if larp_core::switch::performance().enabled() {
+        a.layout.detile_banded(tiled, a.mip, a.slice, linear, row as usize, depth as usize)
+    } else {
+        a.layout.detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize)
+    };
     if r.is_err() {
         tracing::warn!(?r, desc = ?c.desc, subresource, "texture computer: copy out of a texture failed");
     }

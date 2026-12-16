@@ -302,6 +302,20 @@ fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
 
+// Detailed timings only feed the debug frame line. Keep their exact
+// accounting in diagnostics and in the reference comparison. Card-time
+// measurements and the actual queued writes are independent of this.
+#[inline]
+fn measure_writes(tuned: bool) -> bool {
+    cfg!(feature = "diagnostics") || !tuned
+}
+
+#[inline]
+fn record_queued(event: Event, bytes: u64) {
+    count(2 * event as usize, 1);
+    count(2 * event as usize + 1, bytes);
+}
+
 /// Upload buffers made for the feed since the start: arenas, buffers of
 /// their own; and their bytes.
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -722,9 +736,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    let measure = measure_writes(larp_core::switch::performance().enabled());
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = measure.then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -742,8 +757,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
+                        if measure { record_queued(event, (b - a) as u64); }
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
@@ -758,7 +772,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
             // The card's own bytes passed over in this section.
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
-            if kept < passed {
+            if measure && kept < passed {
                 if !refused {
                     count(REFUSED, 1);
                     refused = true;
@@ -767,7 +781,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1968,6 +1984,36 @@ mod tests {
             assert_eq!(got, expected, "from={from} to={to} skip={skip:?}");
             assert_eq!(got_into, expected);
         }
+    }
+
+    #[test]
+    fn detailed_write_measurement_remains_in_diagnostics() {
+        assert!(super::measure_writes(false));
+        assert_eq!(super::measure_writes(true), cfg!(feature = "diagnostics"));
+    }
+
+    #[test]
+    #[ignore = "timing only the instrumentation around heap notifications"]
+    fn time_feed_instrumentation() {
+        use std::time::Instant;
+        let mut times = [Vec::new(), Vec::new()];
+        for trial in 0..10 {
+            for mode in [trial % 2, 1 - trial % 2] {
+                let start = Instant::now();
+                for _ in 0..100_000 {
+                    let measure = super::measure_writes(std::hint::black_box(mode == 1));
+                    let held = measure.then(Instant::now);
+                    let n = std::hint::black_box(256);
+                    if measure { super::record_queued(super::Event::Material, n); }
+                    if let Some(held) = held {
+                        super::count(super::HELD_US, held.elapsed().as_micros() as u64);
+                    }
+                }
+                if trial != 0 { times[mode].push(start.elapsed().as_micros()); }
+            }
+        }
+        for t in &mut times { t.sort_unstable(); }
+        eprintln!("100000 notification instrumentation calls only, median reference {} us, tuned {} us", times[0][4], times[1][4]);
     }
 
     #[test]

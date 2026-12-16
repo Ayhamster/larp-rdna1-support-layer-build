@@ -43,8 +43,11 @@ use super::host::{GraphicsState, HostPipeline};
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
+    // Same decision for shader preparation and every subsequent draw.
+    skip: OnceLock<Option<usize>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
+    completion: Completion,
     /// The worker making it now, as its index plus one; 0 while no worker
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
@@ -99,7 +102,9 @@ impl Pending {
         Pending {
             shaders,
             graphics,
+            skip: OnceLock::new(),
             queue_state: AtomicU8::new(NOT_QUEUED),
+            completion: Completion::default(),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
             key,
@@ -121,7 +126,9 @@ impl Pending {
         Pending {
             shaders: base.shaders.clone(),
             graphics: None,
+            skip: OnceLock::new(),
             queue_state: AtomicU8::new(NOT_QUEUED),
+            completion: Completion::default(),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
             key: quad_key(&base.key),
@@ -134,6 +141,21 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
         }
+    }
+
+    fn announce(&self) {
+        self.completion.signal(larp_core::switch::performance().enabled(), self.made.get().is_some());
+    }
+
+    pub(super) fn skipped(&self) -> Option<&str> {
+        if let Some(base) = &self.base {
+            return base.skipped();
+        }
+        let index = self.skip.get_or_init(|| {
+            let overlay = self.graphics.as_deref().is_some_and(GraphicsState::colour_overlay);
+            super::skip_index(&self.shaders, overlay)
+        });
+        index.map(|i| self.shaders[i].hash.as_str())
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -159,17 +181,13 @@ impl Pending {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (LARP_WARM_BAD=0: the list is unread)");
             let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            self.announce();
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            self.announce();
             return;
         }
         let host = || match &self.base {
@@ -267,9 +285,7 @@ impl Pending {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            self.announce();
             return;
         };
         if made.is_none() || !self.release_if_unasked(keep_resident) {
@@ -286,11 +302,7 @@ impl Pending {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
+        self.announce();
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -477,6 +489,13 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
+// A short Windows commit spike used to disable retention for the rest
+// of a session. Resume only after two full samples above 6 GiB free.
+// Keep the original 4 GiB stop threshold and all per-driver cache checks.
+fn recovered(streak: u8, paused: bool, headroom: u64) -> u8 {
+    if paused && headroom >= 6 << 30 { (streak + 1).min(2) } else { 0 }
+}
+
 fn refresh_drawn_commit_guard() {
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return;
@@ -632,8 +651,49 @@ static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+type Bell = (Mutex<()>, Condvar);
+static DONE: Bell = (Mutex::new(()), Condvar::new());
+
+// A pending pipeline only gets a final answer once, including a permanent
+// refusal. A warmup which releases an unasked pipeline is NOT that answer.
+// Register interest and publish completion on the same atomic. If registration
+// wins, signal takes the same lock as the waiter before notifying. Otherwise
+// the failed acquire observes the publication (including made.set) and the
+// waiter's check under the lock cannot find an empty cell.
+#[derive(Default)]
+struct Completion(AtomicU8);
+
+impl Completion {
+    const INTERESTED: u8 = 1;
+    const PUBLISHED: u8 = 2;
+
+    fn bell(&self) -> &'static Bell {
+        // Pending is held by Arc throughout a wait. Bound storage independently
+        // of the size of the pipeline catalog, spreading unrelated waits out.
+        static BELLS: [Bell; 128] = [const { (Mutex::new(()), Condvar::new()) }; 128];
+        let addr = std::ptr::from_ref(self) as usize;
+        &BELLS[((addr >> 5) ^ (addr >> 13)) % BELLS.len()]
+    }
+
+    fn subscribe(&self, tuned: bool) -> &'static Bell {
+        if !tuned { return &DONE; }
+        let _ = self.0.compare_exchange(0, Self::INTERESTED, Ordering::AcqRel, Ordering::Acquire);
+        self.bell()
+    }
+
+    fn signal(&self, tuned: bool, published: bool) {
+        let (lock, done) = if tuned {
+            if !published || self.0.swap(Self::PUBLISHED, Ordering::AcqRel) != Self::INTERESTED {
+                return;
+            }
+            self.bell()
+        } else {
+            &DONE
+        };
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
@@ -908,7 +968,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         // its maker under the same lock): it runs below normal, this thread
         // does not, so it is raised for as long as it makes it.
         boost_maker(p);
-        let (lock, done) = &DONE;
+        let (lock, done) = p.completion.subscribe(larp_core::switch::performance().enabled());
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
         while p.made.get().is_none() {
@@ -1269,7 +1329,7 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed. At each wake the worker
 /// making it, once one has taken it, is raised to normal priority
-/// ([`boost_maker`]), outside `DONE`'s lock; `made` is looked at under the
+/// ([`boost_maker`]), outside the completion lock; `made` is looked at under the
 /// lock before each wait, and set before the lock is taken to notify, so no
 /// notification is missed. A pipeline still queued when the wait begins has
 /// no maker to raise, and the next wake may be its own completion: the
@@ -1277,7 +1337,7 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// ([`boost_on_pop`]).
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
-    let (lock, done) = &DONE;
+    let (lock, done) = p.completion.subscribe(larp_core::switch::performance().enabled());
     loop {
         boost_maker(p);
         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1317,7 +1377,7 @@ fn queue(p: &Arc<Pending>) {
     if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
         return;
     }
-    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
+    if p.skipped().is_none() && !p.shaders.is_empty() {
         start(p, QUEUED);
     }
 }
@@ -1691,6 +1751,7 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        let mut recovery = 0;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
@@ -1708,6 +1769,19 @@ fn progress() {
                     if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
                         refresh_drawn_commit_guard();
                     }
+                    if larp_core::switch::performance() == larp_core::switch::Performance::Balanced
+                        && crate::ambient::on_amd_without_dxr()
+                    {
+                        recovery = recovered(recovery, DRAWN_COMMIT_LOW.load(Ordering::Relaxed), commit.headroom());
+                        if recovery >= 2 && DRAWN_COMMIT_LOW.swap(false, Ordering::Relaxed) {
+                            DRAWN_COMMIT_WARNED.store(false, Ordering::Relaxed);
+                            recovery = 0;
+                            tracing::info!(headroom_mib = commit.headroom() >> 20,
+                                "pipelines: resuming retention after Windows commit recovery");
+                        }
+                    }
+                } else {
+                    recovery = 0;
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -3089,11 +3163,7 @@ fn lost(slot: usize) {
     }
     let _ = p.made.set(None);
     std::sync::atomic::fence(Ordering::SeqCst);
-    {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
-    }
+    p.announce();
     // The crashed worker never comes back from its compile: drop its busy
     // and worker counts before replacing it, and count its queue slot done.
     BUSY.fetch_sub(1, Ordering::Relaxed);
@@ -3297,6 +3367,74 @@ mod tests {
         assert_eq!(default_workers_for(4, Some(127)), 3);
     }
 
+    #[test]
+    fn only_a_final_answer_wakes_waiters_and_publication_cannot_be_missed() {
+        for first in [true, false] {
+            let gate = Completion::default();
+            let answer = OnceLock::new();
+            std::thread::scope(|scope| {
+                let barrier = Arc::new(std::sync::Barrier::new(5));
+                if first {
+                    answer.set(42u32).unwrap();
+                    gate.signal(true, true);
+                }
+                for _ in 0..4 {
+                    let barrier = Arc::clone(&barrier);
+                    let (gate, answer) = (&gate, &answer);
+                    scope.spawn(move || {
+                        let (lock, bell) = gate.subscribe(true);
+                        barrier.wait();
+                        let held = lock.lock().unwrap();
+                        let (_held, result) = bell.wait_timeout_while(held, Duration::from_secs(3),
+                            |_| answer.get().is_none()).unwrap();
+                        assert!(!result.timed_out(), "a waiter missed the final answer");
+                        assert_eq!(answer.get(), Some(&42));
+                    });
+                }
+                barrier.wait();
+                if !first {
+                    gate.signal(true, false);
+                    assert_eq!(gate.0.load(Ordering::Acquire), Completion::INTERESTED);
+                    answer.set(42).unwrap();
+                    gate.signal(true, true);
+                }
+            });
+            assert_eq!(gate.0.load(Ordering::Acquire), Completion::PUBLISHED);
+        }
+    }
+
+    #[test]
+    fn timed_out_registration_can_be_followed_by_another_wait() {
+        let gate = Completion::default();
+        let (lock, bell) = gate.subscribe(true);
+        let held = lock.lock().unwrap();
+        let (_held, result) = bell.wait_timeout_while(held, Duration::from_millis(1), |_| true).unwrap();
+        assert!(result.timed_out());
+        drop(_held);
+        assert!(std::ptr::eq(gate.subscribe(true), gate.bell()));
+        gate.signal(true, true);
+        assert_eq!(gate.0.load(Ordering::Acquire), Completion::PUBLISHED);
+    }
+
+    #[test]
+    #[ignore = "synthetic pipeline completion benchmark"]
+    fn time_pipeline_notifications() {
+        const N: usize = 96_000;
+        let mut times = [Vec::new(), Vec::new()];
+        for trial in 0..10 {
+            for mode in [trial % 2, 1 - trial % 2] {
+                let gates = (0..N).map(|_| Completion::default()).collect::<Vec<_>>();
+                let start = Instant::now();
+                for gate in &gates { gate.signal(mode == 1, true); }
+                let us = start.elapsed().as_micros();
+                std::hint::black_box(&gates);
+                if trial != 0 { times[mode].push(us); }
+            }
+        }
+        for t in &mut times { t.sort_unstable(); }
+        eprintln!("{N} unwatched pipeline completions, median reference {} us, tuned {} us", times[0][4], times[1][4]);
+    }
+
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
         let shader = Arc::new(Shader {
             stage,
@@ -3466,6 +3604,16 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn commit_recovery_requires_two_healthy_samples_and_resets_on_pressure() {
+        let reserve = 6 << 30;
+        assert_eq!(recovered(0, false, reserve), 0);
+        assert_eq!(recovered(0, true, reserve), 1);
+        assert_eq!(recovered(1, true, reserve - 1), 0);
+        assert_eq!(recovered(1, true, reserve), 2);
+        assert_eq!(recovered(1, false, reserve), 0);
     }
 
     #[test]

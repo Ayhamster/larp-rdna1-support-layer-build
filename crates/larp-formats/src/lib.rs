@@ -5,6 +5,8 @@
 //! BCPack textures, audio codecs (XMA2, Opus), and the zlib streams used by
 //! hardware decompression.
 
+// Retain the scalar decoder as a fallback and test oracle.
+#[path = "bcpack_fast.rs"]
 pub mod bcpack;
 pub mod gfx;
 pub mod texture;

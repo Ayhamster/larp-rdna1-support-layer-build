@@ -795,23 +795,207 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+// PS_FogVolumeProxy, identified on the 1.0.2.1 title by LumeGX-RDNA1
+// (16bdc88e, crates/larp-gpu/src/postsweep.rs). Its local fog can flash
+// white on AMD GPUs without ray queries when a bright window comes into view.
+const LOCAL_FOG_PROXY: &str = "c3f65a5eb6b8cbb3";
+
+// Volumetric overlay program IDs from LumeGX-RDNA1 16bdc88e,
+// postsweep.rs. Do not blanket-disable particles, fog calculation, or
+// temporal reconstruction. Only optional colour overlays are eligible.
+const VOLUME_VFX: &str = "0b00690f7f32433e";
+const VOLUME_DITHER: &str = "dac1252d7f9df5a9";
+// Interleaved weighted and unweighted alpha-clipped reconstruction.
+// The separate spotlight, weather and scattering programs stay intact.
+const ROOM_RECONSTRUCTION: [&str; 2] = ["11cc34a2210283c5", "44075920b0228c00"];
+const FOG_COMPOSITES: [&str; 5] = [
+    "192417d57619528e", "569883d1fd592988", "5449569da99f021b",
+    "474040c934538356", "97d60e1b62004e01",
+];
+
+// IDs from the same LumeGX postsweep table. A bound program identifies
+// an effect, not proof of a visual bug. Only the optional thin-haze test
+// filters the spotlight and measures in-place diffusion. Compute still runs.
+const SPOTLIGHT: &str = "15c34c906ac8b908";
+const DIFFUSION: [&str; 2] = ["2c2075d881142585", "731a39171b568298"];
+const ATMOSPHERE: [(&str, &str); 14] = [
+    (VOLUME_VFX, "volume effects"), (VOLUME_DITHER, "dithered volume"),
+    (ROOM_RECONSTRUCTION[0], "weighted volume"), (ROOM_RECONSTRUCTION[1], "alpha volume"),
+    (FOG_COMPOSITES[0], "apply fog"), (FOG_COMPOSITES[1], "composite fog"),
+    (FOG_COMPOSITES[2], "orthographic fog"), (FOG_COMPOSITES[3], "temporal fog"),
+    (FOG_COMPOSITES[4], "temporal orthographic fog"),
+    (SPOTLIGHT, "volumetric spotlight"),
+    ("738d38d6515d3176", "diffusion"), (DIFFUSION[0], "diffusion heat haze"),
+    ("1a90e86251be0059", "indirect diffusion"), (DIFFUSION[1], "indirect diffusion heat haze"),
+];
+
+pub(crate) fn atmosphere_index(hash: &str) -> Option<u8> {
+    ATMOSPHERE.iter().position(|&(key, _)| key == hash).map(|n| n as u8)
+}
+
+pub(crate) fn known_diffusion(index: u8) -> bool {
+    ATMOSPHERE.get(usize::from(index)).is_some_and(|(hash, _)| DIFFUSION.contains(hash))
+}
+
+pub(crate) fn note_atmosphere(index: u8) {
+    use std::sync::Once;
+    static SEEN: [Once; ATMOSPHERE.len()] = [const { Once::new() }; ATMOSPHERE.len()];
+    let i = usize::from(index);
+    SEEN[i].call_once(|| {
+        let (hash, effect) = ATMOSPHERE[i];
+        tracing::info!(hash, effect, "RDNA 1 lighting: binding atmosphere shader");
     });
-    if hashes.is_empty() {
-        return None;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fog {
+    Original,
+    NoProxy,
+    ClearAir,
+    ClearRoom,
+    ClearFog,
+    ThinHaze,
+}
+
+impl Fog {
+    fn select(option: Option<&str>, eligible: bool) -> Self {
+        if !eligible { return Self::Original; }
+        match option.map(str::trim) {
+            Some("0") => Self::NoProxy,
+            Some("clear-air") => Self::ClearAir,
+            Some("clear-room") => Self::ClearRoom,
+            Some("clear-fog") => Self::ClearFog,
+            Some("thin-haze") => Self::ThinHaze,
+            _ => Self::Original,
+        }
     }
-    shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+
+    fn skip(self, stage: &str, hash: &str, overlay: bool) -> bool {
+        if self == Self::Original || stage != "pixel" { return false; }
+        if hash == LOCAL_FOG_PROXY { return true; }
+        if !overlay || self == Self::NoProxy { return false; }
+        if self == Self::ThinHaze { return hash == SPOTLIGHT; }
+        matches!(hash, VOLUME_VFX | VOLUME_DITHER)
+            || (self == Self::ClearRoom && ROOM_RECONSTRUCTION.contains(&hash))
+            || (self == Self::ClearFog && FOG_COMPOSITES.contains(&hash))
+    }
+}
+
+fn skip_settings() -> &'static (Vec<String>, Fog) {
+    static SKIP: OnceLock<(Vec<String>, Fog)> = OnceLock::new();
+    SKIP.get_or_init(|| {
+        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
+        let mode = std::env::var("LARP_FOG_VOLUMES").ok();
+        let fog = Fog::select(mode.as_deref(), crate::ambient::on_amd_without_dxr());
+        (parse_skip_hashes(&value), fog)
+    })
+}
+
+pub(crate) fn thin_haze() -> bool {
+    skip_settings().1 == Fog::ThinHaze
+}
+
+fn skip_index(shaders: &[Arc<Shader>], overlay: bool) -> Option<usize> {
+    let (hashes, fog) = skip_settings();
+    if hashes.is_empty() && *fog == Fog::Original { return None; }
+    shaders.iter().position(|shader| {
+        fog.skip(shader.stage, &shader.hash, overlay) || hashes.contains(&shader.hash)
+    })
+}
+
+// A pipeline can be built for the warm cache without ever getting drawn.
+// Only log passes encountered while recording a title command, once per ID.
+fn report_haze(hash: &str) {
+    use std::sync::Once;
+    static PROXY: Once = Once::new();
+    const COUNT: usize = 3 + FOG_COMPOSITES.len() + ROOM_RECONSTRUCTION.len();
+    static OVERLAYS: [Once; COUNT] = [const { Once::new() }; COUNT];
+    let index = match hash {
+        LOCAL_FOG_PROXY => {
+            crate::comparison::note(crate::comparison::PROXY, 1);
+            PROXY.call_once(|| tracing::info!(hash, "indoor lighting: bypassing PS_FogVolumeProxy"));
+            return;
+        }
+        VOLUME_VFX => 0,
+        VOLUME_DITHER => 1,
+        SPOTLIGHT => COUNT - 1,
+        _ => {
+            let Some(id) = FOG_COMPOSITES.iter().chain(&ROOM_RECONSTRUCTION).position(|&h| h == hash) else { return };
+            2 + id
+        }
+    };
+    crate::comparison::note(crate::comparison::HAZE, 1);
+    OVERLAYS[index].call_once(|| tracing::info!(hash, "indoor lighting: bypassing blended haze overlay"));
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    if this.is_null() { return false; }
+    let Some(hash) = pipeline(this).host.skipped() else { return false };
+    report_haze(hash);
+    true
+}
+
+#[cfg(test)]
+mod haze_tests {
+    use super::*;
+
+    #[test]
+    fn tracing_atmosphere_does_not_disable_producers_or_composites() {
+        for (i, &(hash, _)) in ATMOSPHERE.iter().enumerate() {
+            assert_eq!(atmosphere_index(hash), Some(i as u8));
+            assert!(!Fog::NoProxy.skip("pixel", hash, true));
+            assert!(!Fog::ClearFog.skip("compute", hash, true));
+            assert!(!Fog::ClearFog.skip("pixel", hash, false));
+        }
+        assert_eq!(atmosphere_index(LOCAL_FOG_PROXY), None);
+        assert_eq!(atmosphere_index("other"), None);
+    }
+
+    #[test]
+    fn clear_air_keeps_weather_and_non_overlay_passes() {
+        for mode in [Fog::NoProxy, Fog::ClearAir, Fog::ClearRoom, Fog::ClearFog] {
+            assert!(mode.skip("pixel", LOCAL_FOG_PROXY, false));
+            assert!(!mode.skip("compute", LOCAL_FOG_PROXY, true));
+            for h in [VOLUME_VFX, VOLUME_DITHER] {
+                assert!(!mode.skip("pixel", h, false));
+                assert_eq!(mode.skip("pixel", h, true), mode != Fog::NoProxy);
+            }
+            for h in ROOM_RECONSTRUCTION {
+                assert_eq!(mode.skip("pixel", h, true), mode == Fog::ClearRoom);
+                assert!(!mode.skip("pixel", h, false));
+                assert!(!mode.skip("compute", h, true));
+            }
+            for h in FOG_COMPOSITES {
+                assert_eq!(mode.skip("pixel", h, true), mode == Fog::ClearFog);
+                assert!(!mode.skip("pixel", h, false));
+            }
+            assert!(!mode.skip("pixel", "15c34c906ac8b908", true));
+        }
+    }
+
+    #[test]
+    fn thin_haze_keeps_compute_weather_and_non_overlay_spotlights() {
+        assert_eq!(Fog::select(Some("thin-haze"), true), Fog::ThinHaze);
+        assert_eq!(Fog::select(Some("thin-haze"), false), Fog::Original);
+        assert!(Fog::ThinHaze.skip("pixel", LOCAL_FOG_PROXY, false));
+        for (i, &(hash, _)) in ATMOSPHERE.iter().enumerate() {
+            assert_eq!(Fog::ThinHaze.skip("pixel", hash, true), hash == SPOTLIGHT);
+            assert!(!Fog::ThinHaze.skip("pixel", hash, false));
+            assert!(!Fog::ThinHaze.skip("compute", hash, true));
+            assert_eq!(known_diffusion(i as u8), DIFFUSION.contains(&hash));
+        }
+        assert!(!known_diffusion(u8::MAX));
+    }
+
+    #[test]
+    fn no_extra_suppression_by_default_or_on_native_gpus() {
+        for (flag, fog) in [("0", Fog::NoProxy), ("clear-air", Fog::ClearAir), ("clear-room", Fog::ClearRoom), ("clear-fog", Fog::ClearFog)] {
+            assert_eq!(Fog::select(Some(flag), true), fog);
+            assert_eq!(Fog::select(Some(flag), false), Fog::Original);
+        }
+        assert_eq!(Fog::select(None, true), Fog::Original);
+        assert!(!Fog::Original.skip("pixel", LOCAL_FOG_PROXY, true));
+    }
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -822,7 +1006,7 @@ pub(crate) fn note_drop(this: This) {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(&p.shaders)
+        p.host.skipped()
             .map(|hash| format!("skipped shader {hash}"))
             .or_else(|| {
                 let why = make::missing(&p.host);

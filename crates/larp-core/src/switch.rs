@@ -55,6 +55,67 @@ pub fn word_in<'a>(name: &str, value: Option<&OsStr>, words: &[&'a str]) -> Opti
     found
 }
 
+/// One A/B setting for the Windows RDNA 1 launcher. No changes to GPU
+/// behaviour for callers that did not select a profile. The fast mesh
+/// translator has its own existing switch and cache identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Performance {
+    Reference,
+    Cpu,
+    Optimized,
+    /// Keep GPU mesh and presentation work, free the graphics queue
+    /// for rendering, and restore the normal CPU recording and I/O pools.
+    Balanced,
+}
+
+impl Performance {
+    pub fn enabled(self) -> bool {
+        self != Self::Reference
+    }
+
+    pub fn gpu_enabled(self) -> bool {
+        matches!(self, Self::Optimized | Self::Balanced)
+    }
+
+    pub fn gpu_detile(self) -> bool {
+        self == Self::Optimized
+    }
+
+    pub fn reduced_workers(self) -> bool {
+        matches!(self, Self::Cpu | Self::Optimized)
+    }
+
+    fn parse(value: Option<&OsStr>) -> Self {
+        match word_in("LARP_RDNA1_PERF", value, &["reference", "cpu", "optimized", "balanced"]) {
+            Some("cpu") => Self::Cpu,
+            Some("optimized") => Self::Optimized,
+            Some("balanced") => Self::Balanced,
+            _ => Self::Reference,
+        }
+    }
+}
+
+pub fn performance() -> Performance {
+    static PERF: std::sync::OnceLock<Performance> = std::sync::OnceLock::new();
+    *PERF.get_or_init(|| Performance::parse(std::env::var_os("LARP_RDNA1_PERF").as_deref()))
+}
+
+#[test]
+fn performance_modes_separate_cpu_and_gpu_tests() {
+    for value in [None, Some("unknown"), Some("reference")] {
+        assert!(!Performance::parse(value.map(OsStr::new)).enabled());
+    }
+    let cpu = Performance::parse(Some(OsStr::new("CPU ")));
+    assert!(cpu.enabled());
+    assert!(!cpu.gpu_enabled());
+    let all = Performance::parse(Some(OsStr::new(" optimized")));
+    assert!(all.enabled() && all.gpu_enabled() && all.gpu_detile() && all.reduced_workers());
+    let balanced = Performance::parse(Some(OsStr::new("Balanced")));
+    assert!(balanced.enabled() && balanced.gpu_enabled());
+    assert!(!balanced.gpu_detile() && !balanced.reduced_workers());
+    assert!(cpu.reduced_workers() && !cpu.gpu_detile());
+}
+
 /// What a switch's raw value says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Said<'a> {

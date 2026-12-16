@@ -1214,7 +1214,7 @@ fn is_color_reflection_format(format: u32) -> bool {
 
 /// Whether `layout` is an unordered-access layout (generic, direct-queue, or
 /// compute-queue).
-fn is_uav_layout(layout: u32) -> bool {
+pub(crate) fn is_uav_layout(layout: u32) -> bool {
     matches!(
         layout,
         LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS

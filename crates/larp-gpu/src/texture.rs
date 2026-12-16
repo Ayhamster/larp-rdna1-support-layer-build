@@ -404,20 +404,50 @@ pub(crate) struct Part {
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
-pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, total: u64, parts: &[Part]) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
+    use larp_formats::texture::Layout;
+    let convert = if larp_core::switch::performance().enabled() { Layout::detile_banded } else { Layout::detile };
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
-        let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
+        // D3D12 can omit pitch padding from the final row of an upload.
+        // Never form a mutable slice that extends into the next allocation.
+        let Some(available) = total.checked_sub(p.footprint.Offset) else { return false };
+        let len = (pitch * p.rows as usize * f.Depth as usize).min(available as usize);
+        // SAFETY: the caller holds this upload, including all of the checked span.
         let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
-        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
+        if let Err(e) = convert(layout, tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
             return false;
         }
     }
     true
+}
+
+#[test]
+fn partial_last_row_and_short_upload_do_not_touch_the_next_reservation() {
+    use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d, width: 3, height: 2, depth: 1, mips: 1,
+        element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
+    }).unwrap();
+    let tiled = vec![19; layout.size as usize];
+    let part = Part {
+        mip: 0, slice: 0, rows: 2,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 512,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Width: 3, Height: 2, RowPitch: 256, Depth: 1, ..Default::default() },
+        },
+    };
+    let mut allocation = vec![0xcd; 1024];
+    let parts = &[part];
+    assert!(!detile_into(&layout, &tiled, allocation.as_mut_ptr(), 511, parts));
+    assert!(!detile_into(&layout, &tiled, allocation.as_mut_ptr(), 779, parts));
+    assert!(detile_into(&layout, &tiled, allocation.as_mut_ptr(), 780, parts));
+    assert_eq!(&allocation[512..524], &[19; 12]);
+    assert_eq!(&allocation[768..780], &[19; 12]);
+    assert!(allocation[780..].iter().all(|&b| b == 0xcd));
 }
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be

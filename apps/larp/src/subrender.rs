@@ -619,11 +619,35 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+/// Leave room for the game and streaming workers on six-core Ryzen CPUs.
+/// Core-count tiers from VODKA #2091, bounded by the title's supported slots.
+fn recording_budget(most: usize, threads: usize) -> usize {
+    most.min(match threads {
+        0..=12 => 6,
+        13..=15 => 7,
+        _ => 8,
+    })
+}
+
+#[test]
+fn recording_workers_keep_room_on_six_core_hosts_and_fit_the_table() {
+    for (available, expected) in [(6, 6), (12, 6), (14, 7), (16, 8), (32, 8)] {
+        assert_eq!(recording_budget(8, available), expected);
+        assert_eq!(recording_budget(5, available), 5);
+    }
+}
+
 /// The recording threads to run, if more than the build's: what
 /// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        let workers = if larp_core::switch::performance().reduced_workers() {
+            let threads = std::thread::available_parallelism().map_or(12, |n| n.get());
+            recording_budget(most, threads)
+        } else {
+            most
+        };
+        return (workers > BUILT).then_some(workers);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,

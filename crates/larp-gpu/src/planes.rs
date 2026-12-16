@@ -32,67 +32,9 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-const SOURCE: &str = r#"
-Texture2D<float4> plane : register(t0);
-SamplerState stretch : register(s0);
-cbuffer Params : register(b0) {
-    float exposure_mul;
-    float paper_white_nits;
-    uint flags;
-    float shadow_lift;
-};
-struct Corner {
-    float4 at : SV_Position;
-    float2 uv : TEXCOORD0;
-};
-Corner corner(uint i : SV_VertexID) {
-    Corner c;
-    c.uv = float2(float(i & 1), float(i >> 1)) * 2.0;
-    c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
-    return c;
-}
-float3 pq_to_linear(float3 pq) {
-    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
-    float3 num = max(p - 0.8359375, 0.0);
-    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
-    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
-}
-float3 linear_to_pq(float3 nits) {
-    float3 y = saturate(nits / 10000.0);
-    float3 p = pow(y, 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
-}
-float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
-    if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
-        return col;
-    }
-    if (exposure_mul != 1.0) {
-        if ((flags & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
-        } else {
-            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
-            col.rgb = pow(saturate(lin), 1.0 / 2.2);
-        }
-    }
-    // SDR scene only. Raise the toe of the curve without a pedestal at
-    // black or a change to highlights. A common gain keeps hue.
-    if (shadow_lift > 0.0) {
-        float peak = max(0.0, max(col.r, max(col.g, col.b)));
-        float weight = saturate(1.0 - peak / 0.60);
-        col.rgb *= 1.0 + shadow_lift * weight * weight / (peak + 0.025);
-    }
-    return col;
-}
-"#;
+const SOURCE: &str = include_str!("../shaders/planes.hlsl");
+const VERTEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/planes-corner.dxil"));
+const PIXEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/planes-texel.dxil"));
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
@@ -106,6 +48,25 @@ pub fn ask_exposure(ev: f64) {
 /// Current exposure offset in EV.
 pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
+}
+
+use crate::ambient::Grade;
+
+fn plane_flags(hdr: bool, blend: bool, grade: Grade) -> u32 {
+    match (hdr, blend, grade) {
+        (true, true, _) => 2,
+        (true, false, _) => 1,
+        (false, false, Grade::Natural) => 4,
+        (false, false, Grade::Daylight) => 8,
+        _ => 0,
+    }
+}
+
+fn parameters(hdr: bool, blend: bool, grade: Grade, ev: f32, paper_white: f32, lift: f32) -> [u32; 4] {
+    let exposure_mul = if blend { 1.0f32 } else { ev.exp2() };
+    let flags = plane_flags(hdr, blend, grade);
+    let lift = if hdr || blend { 0.0 } else { lift };
+    [exposure_mul.to_bits(), paper_white.to_bits(), flags, lift.to_bits()]
 }
 
 /// Shadow lift is an optional SDR presentation adjustment, from 0 to 0.12.
@@ -128,7 +89,7 @@ fn shadow_lift() -> f32 {
 
 /// Whether the base plane needs a draw at matching sizes.
 pub(crate) fn adjustment_active() -> bool {
-    exposure_ev().abs() > 1e-4 || (!crate::hdr::hdr_active() && shadow_lift() > 0.0)
+    exposure_ev().abs() > 1e-4 || (!crate::hdr::hdr_active() && (shadow_lift() > 0.0 || crate::ambient::grade_scene() != Grade::Off))
 }
 
 /// Status string for the F10 settings menu.
@@ -272,9 +233,32 @@ impl Pass {
     }
 
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+        if larp_core::switch::performance().gpu_enabled() && crate::ambient::on_amd_without_dxr()
+            && !VERTEX.is_empty() && !PIXEL.is_empty()
+        {
+            match self.create(device, format, blend, VERTEX, PIXEL) {
+                Ok(pipeline) => return Ok(pipeline),
+                Err(error) => tracing::warn!(%error, "present planes: using system compiler"),
+            }
+        }
+        self.compile(device, format, blend)
+    }
+
+    fn compile(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
         let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        self.create(device, format, blend, &vs, &ps)
+    }
+
+    fn create(
+        &self,
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        blend: bool,
+        vs: &[u8],
+        ps: &[u8],
+    ) -> windows::core::Result<ID3D12PipelineState> {
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -295,8 +279,8 @@ impl Pass {
         unsafe {
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&self.root),
-                VS: code(&vs[..]),
-                PS: code(&ps[..]),
+                VS: code(vs),
+                PS: code(ps),
                 BlendState: blending,
                 SampleMask: u32::MAX,
                 RasterizerState: D3D12_RASTERIZER_DESC {
@@ -398,18 +382,10 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let lift = if hdr || blend { 0.0 } else { shadow_lift() };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, lift.to_bits()];
+        let constants = parameters(
+            crate::hdr::hdr_active(), blend, crate::ambient::grade_scene(),
+            exposure_ev(), crate::hdr::paper_white(), shadow_lift(),
+        );
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -446,6 +422,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn colour_grading_only_touches_the_sdr_scene() {
+        for hdr in [false, true] {
+            for blend in [false, true] {
+                for (grade, bit) in [(Grade::Natural, 4), (Grade::Daylight, 8)] {
+                    let off = plane_flags(hdr, blend, Grade::Off);
+                    assert_eq!(off & 12, 0);
+                    assert_eq!(plane_flags(hdr, blend, grade), if hdr || blend { off } else { bit });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shadow_lift_accepts_only_a_bounded_sdr_adjustment() {
         for invalid in [None, Some("off"), Some("NaN"), Some("inf"), Some("-0.01"), Some("0.13")] {
             assert_eq!(parse_shadow_lift(invalid), 0.0);
@@ -470,3 +459,8 @@ mod tests {
         assert!((uw.Width - 2857.67).abs() < 1.0);
     }
 }
+
+#[cfg(any(test, feature = "rdna1-check"))]
+mod check;
+#[cfg(any(test, feature = "rdna1-check"))]
+pub(crate) use check::check;

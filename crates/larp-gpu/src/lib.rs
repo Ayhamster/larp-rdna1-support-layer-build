@@ -20,6 +20,10 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod ambient;
+mod detile_gpu;
+mod comparison;
+#[cfg(any(test, feature = "rdna1-check"))]
+pub mod rdna1_check;
 mod allocators;
 mod askwhy;
 mod texheap;

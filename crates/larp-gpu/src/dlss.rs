@@ -288,6 +288,16 @@ pub(crate) fn upscaler() -> u32 {
     })
 }
 
+/// The active selection for frame comparisons. Reading it must never
+/// latch a requested setting before the title has taken it.
+pub(crate) fn active_scale() -> (&'static str, u32) {
+    let v = TAKEN.load(Relaxed);
+    if NOT_USED.get().is_some() || v == NOT_TAKEN || upscaler_of(v) == OWN {
+        return ("title", 0);
+    }
+    (name(upscaler_of(v)), v as u32)
+}
+
 /// DLSS or FSR answers as the title was last told, or as asked before it
 /// was told anything (for the settings menu).
 pub(crate) fn on() -> bool {

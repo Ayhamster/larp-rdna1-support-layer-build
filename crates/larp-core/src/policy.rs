@@ -52,21 +52,15 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
 /// Canonicalizes the longest existing prefix of `path` and re-appends the
 /// rest, so that paths which do not exist yet can still be compared.
 fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|source| PolicyError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?
-            .join(path)
-    };
-
-    let mut existing = absolute.as_path();
+    // Canonicalize the input as supplied. Choosing a drive up front
+    // for a rooted path can resolve it under the wrong directory (e.g.
+    // a Unix path under Wine where the home directory has its own drive).
+    // Only an empty relative prefix needs the current directory explicitly.
+    let mut existing = path;
     let mut rest = Vec::new();
     loop {
-        match std::fs::canonicalize(existing) {
+        let prefix = if existing.as_os_str().is_empty() { Path::new(".") } else { existing };
+        match std::fs::canonicalize(prefix) {
             Ok(canon) => {
                 let mut out = canon;
                 for component in rest.iter().rev() {
@@ -138,6 +132,19 @@ mod tests {
                 }
                 other => panic!("expected InsideRepo for {inside:?}, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn rejects_the_same_tree_by_its_resolved_path() {
+        let here = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).expect("the crate directory");
+        let root = here.parent().unwrap().parent().unwrap();
+        assert!(root.join(ROOT_MARKER).is_file());
+        for path in [here.clone(), here.join("nonexistent-output").join("cache")] {
+            assert!(
+                matches!(ensure_outside_repo(&path), Err(PolicyError::InsideRepo { root: found, .. }) if found == root),
+                "the resolved path must still be protected: {path:?}"
+            );
         }
     }
 

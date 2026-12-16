@@ -58,98 +58,16 @@ pub(crate) const DRAW_INDEXED_ARGS_AT: u64 = 32;
 
 /// Structured word buffers: `D3DCompile` may be vkd3d-shader's, which lacks the
 /// byte-address methods and embedded root signatures (`crate::indirect`).
-const PREP: &str = r#"
-cbuffer Info : register(b0) {
-    uint stride_words;
-    uint max_records;
-    uint max_primitives;
-    uint group_cap;
-    uint has_count;
-    uint build_map;
-    uint args_word;
-    uint count_word;
-};
-StructuredBuffer<uint> args : register(t0);
-StructuredBuffer<uint> count_buf : register(t1);
-RWStructuredBuffer<uint> out_args : register(u0);
-RWStructuredBuffer<uint> slot_map : register(u1);
-[numthreads(1, 1, 1)]
-void main() {
-    uint n = has_count != 0 ? min(count_buf[count_word], max_records) : max_records;
-    uint cap = min(group_cap, 65535u);
-    uint total = 0;
-    for (uint r = 0; r < n; ++r) {
-        if (total >= cap) {
-            break;
-        }
-        uint at = args_word + r * stride_words;
-        uint gx = args[at];
-        uint gy = args[at + 1];
-        uint gz = args[at + 2];
-        // 1D console dispatches (bymsec/victory-rx580 1dda3e0): y or z of 0 counts as 1.
-        uint g = gx * max(gy, 1u) * max(gz, 1u);
-        uint take = min(g, cap - total);
-        if (build_map != 0) {
-            for (uint k = 0; k < take; ++k) {
-                slot_map[total + k] = k;
-            }
-        }
-        total += take;
-    }
-    out_args[0] = total;
-    out_args[1] = 1;
-    out_args[2] = 1;
-    out_args[3] = 0;
-    out_args[4] = total * max_primitives * 3;
-    out_args[5] = 1;
-    out_args[6] = 0;
-    out_args[7] = 0;
-    out_args[8] = total * max_primitives * 3;
-    out_args[9] = 1;
-    out_args[10] = 0;
-    out_args[11] = 0;
-    out_args[12] = 0;
-}
-"#;
+const PREP: &str = include_str!("../shaders/mesh-prepare.hlsl");
+const PREP_DXIL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh-prepare.dxil"));
 
 /// [`PREP`] for a run of single-record indirect dispatches with no count, each with its own
 /// program: one thread an entry of the run's table ([`RUN_TABLE_BYTES`]), its arguments to its
 /// slot ([`SLOT_BYTES`]). The table is upload memory the list's recording fills draw by draw
 /// after this pass is recorded (`Run::add`), and the GPU reads it when the list runs. Same
 /// root signature as [`PREP`].
-const RUN: &str = r#"
-StructuredBuffer<uint> args : register(t0);
-StructuredBuffer<uint> table : register(t1);
-RWStructuredBuffer<uint> out_args : register(u0);
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint i = id.x;
-    if (i >= table[0]) {
-        return;
-    }
-    uint e = 4 + i * 4;
-    uint at = table[e];
-    uint max_primitives = table[e + 1];
-    uint cap = min(table[e + 2], 65535u);
-    // 1D console dispatches (bymsec/victory-rx580 1dda3e0): y or z of 0 counts as 1.
-    uint g = args[at] * max(args[at + 1], 1u) * max(args[at + 2], 1u);
-    uint total = min(g, cap);
-    uint o = i * 16;
-    out_args[o] = total;
-    out_args[o + 1] = 1;
-    out_args[o + 2] = 1;
-    out_args[o + 3] = 0;
-    out_args[o + 4] = total * max_primitives * 3;
-    out_args[o + 5] = 1;
-    out_args[o + 6] = 0;
-    out_args[o + 7] = 0;
-    out_args[o + 8] = total * max_primitives * 3;
-    out_args[o + 9] = 1;
-    out_args[o + 10] = 0;
-    out_args[o + 11] = 0;
-    out_args[o + 12] = 0;
-}
-"#;
+const RUN: &str = include_str!("../shaders/mesh-run.hlsl");
+const RUN_DXIL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh-run.dxil"));
 
 /// [`RUN`] with regions: one group of [`RUN_SLOTS`] threads, a thread an entry. Each entry's
 /// part takes its groups' bytes and one group more (so its start, rounded up to a whole group of
@@ -159,84 +77,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// past the output's end is cut to the groups that fit and counted (the count zeroed by the
 /// process's first run: the output's memory starts undefined). Entries' word 3: their
 /// program's bytes a group.
-const REGIONS: &str = r#"
-cbuffer Info : register(b0) {
-    uint usable;
-    uint table_word;
-    uint zero_count;
-    uint pad3;
-    uint pad4;
-    uint pad5;
-    uint pad6;
-    uint pad7;
-};
-StructuredBuffer<uint> args : register(t0);
-StructuredBuffer<uint> table : register(t1);
-RWStructuredBuffer<uint> out_args : register(u0);
-RWStructuredBuffer<uint> output : register(u1);
-groupshared uint sums[256];
-[numthreads(256, 1, 1)]
-void main(uint i : SV_GroupIndex) {
-    uint n = table[0];
-    bool live = i < n;
-    uint total = 0;
-    uint max_primitives = 0;
-    uint gb = 4;
-    uint size = 0;
-    if (live) {
-        uint e = 4 + i * 4;
-        uint at = table[e];
-        max_primitives = table[e + 1];
-        uint cap = min(table[e + 2], 65535u);
-        gb = max(table[e + 3], 4u);
-        // 1D console dispatches (bymsec/victory-rx580 1dda3e0): y or z of 0 counts as 1.
-        uint g = args[at] * max(args[at + 1], 1u) * max(args[at + 2], 1u);
-        total = min(g, cap);
-        size = min(total * gb + gb, 0x40000000u);
-    }
-    if (zero_count != 0 && i == 0) {
-        output[table_word + 257] = 0;
-    }
-    sums[i] = size;
-    AllMemoryBarrierWithGroupSync();
-    for (uint d = 1; d < 256; d <<= 1) {
-        uint v = i >= d ? sums[i - d] : 0;
-        GroupMemoryBarrierWithGroupSync();
-        sums[i] = min(sums[i] + v, 0x40000000u);
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (!live) {
-        return;
-    }
-    uint before = sums[i] - size;
-    uint first = (before + gb - 1) / gb;
-    uint start = first * gb;
-    uint fit = start < usable ? (usable - start) / gb : 0;
-    if (sums[i] >= 0x40000000u) {
-        fit = 0;
-    }
-    if (fit < total) {
-        total = fit;
-        uint was;
-        InterlockedAdd(output[table_word + 257], 1u, was);
-    }
-    output[table_word + 1 + i] = first;
-    uint o = i * 16;
-    out_args[o] = total;
-    out_args[o + 1] = 1;
-    out_args[o + 2] = 1;
-    out_args[o + 3] = 0;
-    out_args[o + 4] = total * max_primitives * 3;
-    out_args[o + 5] = 1;
-    out_args[o + 6] = 0;
-    out_args[o + 7] = 0;
-    out_args[o + 8] = total * max_primitives * 3;
-    out_args[o + 9] = 1;
-    out_args[o + 10] = 0;
-    out_args[o + 11] = 0;
-    out_args[o + 12] = 0;
-}
-"#;
+const REGIONS: &str = include_str!("../shaders/mesh-regions.hlsl");
+const REGIONS_DXIL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh-regions.dxil"));
 
 /// A run of single-record indirect mesh dispatches with no count on one host list, their
 /// records in one buffer: one prep pass ([`RUN`]) at the first makes every one's arguments, the
@@ -415,13 +257,16 @@ fn make() -> Option<Buffers> {
     let (output, output_bytes) = output(h)?;
     let slot_map = h.uav_buffer(Pool::Bind, SLOT_MAP_BYTES)?;
     let args = h.uav_buffer(Pool::Bind, ARGS_BYTES)?;
-    let (prep_root, prep_pso) = prep(&h.device, PREP, None)
+    // This does not alter the translated mesh shader, descriptor layout
+    // or region table. Keep the same CPU path and original HLSL available.
+    let tuned = larp_core::switch::performance().gpu_enabled() && crate::ambient::on_amd_without_dxr();
+    let (prep_root, prep_pso) = prep(&h.device, PREP, tuned.then_some(PREP_DXIL), None)
         .inspect_err(|e| tracing::warn!(error = %e, "mesh emulation: no indirect prep pipeline"))
         .ok()?;
-    let (_, run_pso) = prep(&h.device, RUN, Some(&prep_root))
+    let (_, run_pso) = prep(&h.device, RUN, tuned.then_some(RUN_DXIL), Some(&prep_root))
         .inspect_err(|e| tracing::warn!(error = %e, "mesh emulation: no run prep pipeline"))
         .ok()?;
-    let region_pso = prep(&h.device, REGIONS, Some(&prep_root))
+    let region_pso = prep(&h.device, REGIONS, tuned.then_some(REGIONS_DXIL), Some(&prep_root))
         .inspect_err(|e| tracing::warn!(error = %e, "mesh emulation: no region prep pipeline, runs wait for each draw"))
         .ok()
         .map(|(_, pso)| pso);
@@ -474,8 +319,19 @@ fn make() -> Option<Buffers> {
 fn prep(
     device: &ID3D12Device,
     source: &str,
+    embedded: Option<&[u8]>,
     root: Option<&ID3D12RootSignature>,
 ) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let root = match root {
+        Some(root) => root.clone(),
+        None => prep_root(device)?,
+    };
+    if let Some(bytes) = embedded.filter(|b| !b.is_empty()) {
+        match prep_pipeline(device, &root, bytes) {
+            Ok(pso) => return Ok((root, pso)),
+            Err(error) => tracing::warn!(%error, "mesh preparation: reverting to original shader"),
+        }
+    }
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -504,9 +360,14 @@ fn prep(
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = match root {
-        Some(root) => root.clone(),
-        None => crate::host::root_signature_from_params(
+    // SAFETY: the blob's own bytes, valid through pipeline creation.
+    let bytes = unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()) };
+    let pso = prep_pipeline(device, &root, bytes)?;
+    Ok((root, pso))
+}
+
+fn prep_root(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    crate::host::root_signature_from_params(
         device,
         &[
             crate::host::root_param_constants(0, 8),
@@ -515,17 +376,21 @@ fn prep(
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
         ],
-    )?,
-    };
-    // SAFETY: the blob's own bytes.
+    )
+}
+
+fn prep_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    bytes: &[u8],
+) -> windows::core::Result<ID3D12PipelineState> {
+    // SAFETY: the root and shader bytes outlive the creation call.
     unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
             ..Default::default()
-        })?;
-        Ok((root, pso))
+        })
     }
 }
 
@@ -774,3 +639,8 @@ mod tests {
         assert_eq!(buffer_mb_override(Some(OsStr::new("2048"))), Some(1024));
     }
 }
+
+#[cfg(any(test, feature = "rdna1-check"))]
+mod readback;
+#[cfg(any(test, feature = "rdna1-check"))]
+pub(crate) use readback::check;

@@ -738,11 +738,70 @@ impl<'a> ListedShaders<'a> {
     /// The index, and the file's length up to its last whole record: the
     /// same keys and boundary as `shader_index` reads.
     pub(crate) fn new(bytes: &'a [u8]) -> (Self, u64) {
+        if bytes.len() >= 4 << 20 && larp_core::switch::performance().enabled() {
+            // Leave capacity for storage, driver and pipeline workers on a
+            // six-core host. Helpers only live while indexing the saved file.
+            let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 3).clamp(1, 4));
+            if threads > 1 && let Some(result) = Self::parallel(bytes, threads) {
+                return result;
+            }
+        }
+        Self::serial(bytes)
+    }
+
+    fn serial(bytes: &'a [u8]) -> (Self, u64) {
         let mut entries = HashMap::new();
         let whole = visit_shaders(bytes, |full, container| {
             entries.insert(short_hash(full), (full, container, None));
         });
         (Self(entries), whole)
+    }
+
+    /// Split at whole-record boundaries by bytes, keeping results in file
+    /// order even for duplicates. The reader validates each length before
+    /// it enters the index. Pathological record counts and thread startup
+    /// failures take the streaming serial path.
+    fn parallel(bytes: &'a [u8], threads: usize) -> Option<(Self, u64)> {
+        if !bytes.starts_with(SHADERS_TAG) || threads < 2 { return None; }
+        let stride = bytes.len().div_ceil(threads.min(4));
+        let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
+        let mut whole = SHADERS_TAG.len();
+        let mut records = Vec::new();
+        let mut ends = Vec::new();
+        while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+            if records.len() == 131_072 { return None; }
+            whole += 4 + container.len();
+            records.push(container);
+            if whole / stride > ends.len() {
+                ends.push(records.len());
+            }
+        }
+        if ends.last() != Some(&records.len()) { ends.push(records.len()); }
+        if ends.len() < 2 || records.len() < 128 { return None; }
+        let mut entries = HashMap::with_capacity(records.len());
+        let hash = |chunk: &[&[u8]]| chunk.iter().map(|c| blake3::hash(c)).collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            let mut start = ends[0];
+            for &end in &ends[1..] {
+                let chunk = &records[start..end];
+                let job = std::thread::Builder::new().name("larp-shader-index".into())
+                    .spawn_scoped(scope, move || hash(chunk)).ok()?;
+                jobs.push((chunk, job));
+                start = end;
+            }
+            let mut insert = |chunk: &[&'a [u8]], hashes: Vec<blake3::Hash>| {
+                for (&container, full) in chunk.iter().zip(hashes) {
+                    entries.insert(short_hash(full), (full, container, None));
+                }
+            };
+            let first = &records[..ends[0]];
+            insert(first, hash(first));
+            for (chunk, job) in jobs {
+                insert(chunk, job.join().ok()?);
+            }
+            Some((Self(entries), whole as u64))
+        })
     }
 
     /// The hashes of the stored containers, as `shader_index` has them.
@@ -1163,6 +1222,67 @@ mod tests {
                 "catalog {mode}: {count} recipes, {unique_states} unique states, {peak} recipe bytes live, {elapsed_ms} ms"
             );
         }
+    }
+
+    fn synthetic_index(count: u32, mask: u32) -> Vec<u8> {
+        let mut bytes = SHADERS_TAG.to_vec();
+        for i in 0..count {
+            let len = (i * 1025 & mask) + 16;
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(&i.to_le_bytes());
+            bytes.resize(bytes.len() + len as usize - 4, (i >> 5) as u8);
+        }
+        bytes
+    }
+
+    #[test]
+    fn parallel_index_matches_serial_order_boundaries_and_bytes() {
+        let mut file = synthetic_index(1536, 8191);
+        file.extend_from_slice(&16u32.to_le_bytes());
+        file.extend_from_slice(&[0; 16]); // repeat record zero at another offset
+        let whole = file.len() as u64;
+        file.extend_from_slice(&u32::MAX.to_le_bytes());
+        file.push(42);
+        let (serial, expected) = ListedShaders::serial(&file);
+        assert_eq!(expected, whole);
+        for n in [2, 3, 4, 128] {
+            let (index, boundary) = ListedShaders::parallel(&file, n).unwrap();
+            assert_eq!(boundary, whole);
+            assert_eq!(index.hashes(), serial.hashes());
+            for (key, (hash, data, _)) in &index.0 {
+                let original = &serial.0[key];
+                assert_eq!(*hash, original.0);
+                assert!(std::ptr::eq(*data, original.1));
+            }
+        }
+        assert!(ListedShaders::parallel(b"truncated", 3).is_none());
+        assert!(ListedShaders::parallel(SHADERS_TAG, 4).is_none());
+        assert!(ListedShaders::parallel(&file, 1).is_none());
+    }
+
+    #[test]
+    #[ignore = "synthetic 64 MiB shader store benchmark"]
+    fn time_shader_index() {
+        use std::time::Instant;
+        let bytes = synthetic_index(8192, 16383);
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..10 {
+            for mode in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                let (index, boundary) = if mode == 0 {
+                    ListedShaders::serial(&bytes)
+                } else {
+                    ListedShaders::parallel(&bytes, 4).unwrap()
+                };
+                let us = start.elapsed().as_micros();
+                assert_eq!(boundary, bytes.len() as u64);
+                assert_eq!(index.0.len(), 8192);
+                if round > 0 { times[mode].push(us); }
+            }
+        }
+        for t in &mut times { t.sort_unstable(); }
+        eprintln!("8192 cached shaders / {} MiB index median: serial {} us, four threads {} us",
+            bytes.len() >> 20, times[0][4], times[1][4]);
     }
 
     #[test]

@@ -49,11 +49,17 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 32] = [
+const RUNTIME_ONLY: [&str; 37] = [
     // Selecting a save directory does not change a title pipeline description.
     "LARP_DATA_DIR",
     "LARP_SHADOW_LIFT",
+    "LARP_RDNA1_LIGHTING",
+    "LARP_RDNA1_PERF",
     "LARP_AMBIENT_FILL",
+    "LARP_CLEAR_DROPPED_RT",
+    // Bypassing a draw or changing the FSR context does not change any title PSO.
+    "LARP_FOG_VOLUMES",
+    "LARP_FSR_AUTO_EXPOSURE",
     // The number of generated frames changes presentation, not title PSOs.
     "LARP_FRAME_GENERATION",
     "LARP_CLOCK_TRACE",
@@ -694,7 +700,9 @@ mod tests {
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
-            "LARP_DATA_DIR", "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_DATA_DIR", "LARP_CLEAR_DROPPED_RT", "LARP_AMBIENT_FILL", "LARP_SHADOW_LIFT",
+            "LARP_FOG_VOLUMES", "LARP_FSR_AUTO_EXPOSURE", "LARP_RDNA1_LIGHTING", "LARP_RDNA1_PERF",
+            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();

@@ -3707,15 +3707,19 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            if larp_core::switch::performance().enabled() {
+                list.keep_pipeline(&p.name, (&p.pso).into(), (&p.root).into());
+            } else {
+                list.used_pipeline(&p.name);
+                list.keep(&p.pso);
+                list.keep(&p.root);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
-            let _ambient = crate::ambient::Binding::stage(&stage.shader.hash);
+            let _ambient = crate::ambient::Binding::stage(stage.lighting_role);
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
@@ -4620,6 +4624,11 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let haze = crate::ambient::scatter::before(list, self, p);
+        if haze.is_some() && !self.bind(list, p, true) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -4657,8 +4666,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(haze) = haze { haze.finish(list, self); }
         if let Some(stage) = p.stages.first() {
-            crate::ambient::dispatched(list, self, &stage.shader.hash);
+            crate::ambient::dispatched(list, self, stage.lighting_role);
         }
     }
 
@@ -6281,7 +6291,22 @@ impl State {
             } else {
                 half_twins(heap, &self.live, table, &table_plan.half_dwords)
             };
+            // Exposure uses a private list only when a lower limit is
+            // necessary. Never edit a persisted table or a shared word.
+            let mut exposure = None;
+            if table_plan.exposure {
+                let entry = crate::ambient::exposure::ENTRY;
+                if let Some(&word) = self.built_ref(compute, at).words.get(entry) {
+                    exposure = crate::ambient::exposure::private_view(list, host, table, word, || self.single(heap_key, host));
+                }
+            }
             let built = self.built_ref(compute, at);
+            // Cached lists can bypass readable() entirely. Lighting needs
+            // the actual textures even when descriptor setup was reused.
+            if compute && staged_here {
+                let valid = built.words.len().min(built.count as usize);
+                crate::ambient::observe_table(&self.live, heap, first, slot, &table_plan.named, &built.words[..valid]);
+            }
             let len = built.words.len();
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
@@ -6295,7 +6320,7 @@ impl State {
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            if exposure.is_none() && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -6338,6 +6363,9 @@ impl State {
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
+                }
+                if let Some(index) = exposure {
+                    words[start + crate::ambient::exposure::ENTRY] = index;
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
@@ -7902,6 +7930,11 @@ impl State {
             why("prepare failed");
             return false;
         }
+        let haze = if kind == DISPATCH { crate::ambient::scatter::before(list, self, p) } else { None };
+        if haze.is_some() && !self.bind(list, p, true) {
+            why("could not rebind scattering inputs");
+            return false;
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -7959,6 +7992,12 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            if let Some(haze) = haze { haze.finish(list, self); }
+            // FinalGather normally runs indirectly. Capture once after all
+            // parts, while its exact shader inputs are still live.
+            if p.stages.first().is_some_and(|s| s.lighting_role == crate::ambient::Role::Gather) {
+                crate::ambient::gathered(list, self);
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -9303,14 +9342,16 @@ fn clear_dropped_rt_enabled() -> bool {
             crate::host::raytracing_tier(&h.device).unwrap_or(0)
                 < windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_TIER_1_1.0
         });
-        let on = clear_dropped_rt_for(
-            missing_dxr_1_1,
-            std::env::var("LARP_CLEAR_DROPPED_RT").ok().as_deref(),
-        );
+        let override_value = std::env::var("LARP_CLEAR_DROPPED_RT").ok();
+        let on = clear_dropped_rt_for(missing_dxr_1_1, override_value.as_deref());
         if on {
             tracing::info!(
                 default = missing_dxr_1_1,
                 "dropped RT compute: Texture2D UAV outputs will be cleared to zero (LARP_CLEAR_DROPPED_RT)"
+            );
+        } else if override_value.is_some() {
+            tracing::info!(
+                "dropped RT compute: retaining Texture2D UAV outputs (LARP_CLEAR_DROPPED_RT)"
             );
         }
         on

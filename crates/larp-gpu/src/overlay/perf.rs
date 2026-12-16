@@ -90,6 +90,7 @@ fn poll_key() {
         let window = GetForegroundWindow();
         !window.is_invalid() && GetWindowThreadProcessId(window, Some(&mut pid)) != 0 && pid == std::process::id()
     };
+    crate::comparison::poll(ours);
     if ours {
         // SAFETY: as above.
         key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
@@ -137,7 +138,7 @@ fn session(t: u32) -> u32 {
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
 /// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
 /// then count only the title's).
-pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+pub(crate) fn generation() -> (u32, &'static str, bool, bool) {
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };

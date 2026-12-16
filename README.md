@@ -1,48 +1,53 @@
-# larp-rdna1-support-layer-build
+# RDNA 1 Relight for Windows 11
 
-Experimental Windows x64 support layer for AMD Radeon RX 5000 cards, based on
-Imontlaji's RDNA 1 Test3. It uses a no-ray-tracing path with ambient fill,
-safer texture clears, and faster warm pipeline checks.
+[Download Relight for Windows x64](https://github.com/Ayhamster/larp-rdna1-support-layer-build/releases/download/v1.3.2-rdna1-relight/Larp-RDNA1-Relight-Win11-x64.zip)
 
-**Development is ongoing. A full start-to-finish playthrough remains
-unverified.** Later missions, cutscene transitions, and longer sessions still
-need testing.
+This experimental compatibility layer targets AMD Radeon RX 5000 cards
+without hardware ray tracing. The single Series S launcher uses Relight by
+default. It adds indirect light using surface colours and limits excess
+blue haze in dark areas.
 
-## Download and install
+## Install and play
 
-[Download the Windows x64 support layer](https://github.com/Ayhamster/larp-rdna1-support-layer-build/releases/download/v1.3.1-rdna1-support-test3-clean/larp-rdna1-support-layer-build-windows-x64-no-save.zip)
-
-1. Extract the ZIP into a new folder.
-2. Open `Larp-No-Save` and run **`series-s.cmd`**.
-3. At the first prompt, enter the folder containing your own
+1. Extract the entire Windows ZIP into a new, writable folder on an SSD.
+2. Open `Larp-RDNA1-Relight` and double-click **`series-s.cmd`**.
+3. When prompted, enter the folder containing your own
    `game_scarlett_master.exe`. The launcher remembers the folder.
-4. Adjust frame generation under **F10 → Picture**.
+4. Allow time for the first pipeline compilation. Keep the `cache` folder
+   between launches. Your settings and progress stay in `data`.
 
-The ZIP includes the compiled layer, AMD FidelityFX, D3D12 runtimes
-and shader replacements. The first launch may take time to compile
-pipelines. Keep the `cache` folder for later starts.
+The ZIP contains the compatibility layer, runtime libraries and shader
+replacements. You supply your own game files. Use a fresh folder to keep
+older launchers and settings separate.
 
-## Reported test results
+## Settings and known limits
 
-On the test system, city driving reached around 20–25 FPS with frame generation
-off. Prison gameplay reached 30 FPS. Light sources still flickered during the
-opening gameplay.
+- Start with FSR Balanced. Set `upscaler_scale` in `rdna1.ini` to
+  `quality` or `performance` if needed. Adjust frame generation in
+  **F10 → Picture**.
+- The default cap is 60 FPS. Change the cap or automatic streaming budget
+  in `options.ini` with the application closed.
+- Some sunlit walls still show grainy shadow edges. Demanding scenes can
+  fall below 20 rendered FPS. Generated frames are counted separately.
+  A full playthrough and long sessions remain unverified.
+- Press **Ctrl+F3** for a 60-second frame test. After exiting, see
+  `logs/frame-times.csv` and `logs/lighting.csv`.
+  [How to read the reports](docs/rdna1-relight.md)
 
-- CPU: AMD Ryzen 5 3600
-- GPU: AMD Radeon RX 5700 XT (8 GB)
-- RAM: 16 GB DDR4-3200
-- Storage: NVMe SSD. An HDD is strongly discouraged.
-- OS: Windows 11 26H2. Windows 10 has reported issues. Linux is untested.
+The reference PC runs Windows 11 26H2 with an RX 5700 XT (8 GB),
+a Ryzen 5 3600, 16 GB DDR4-3200 and an NVMe SSD. Windows 10 has reported
+issues. Linux is untested for this build.
 
 ## Build from source
 
-Use the Rust toolchain pinned in `rust-toolchain.toml` and make DXC available.
-On Windows, run `cargo build --locked --release -p larp`. The launcher
-sources are in `release/windows-rdna1`.
+Use the Rust toolchain pinned in `rust-toolchain.toml` and put DXC on PATH.
+On Windows run `cargo build --locked --release -p larp`. Launcher sources
+are in `release/windows-rdna1`. The Windows ZIP includes the runtime files
+needed alongside `bin/larp.exe`.
 
 ## Contributors and credits
 
-- **Codex (OpenAI)** contributed the renderer changes, Windows launchers,
+- **Codex (OpenAI)** contributed the renderer changes, Windows launcher,
   release packaging, and verification.
 - [Imontlaji](https://github.com/Imontlaji/larp/tree/v1.3.1-rdna1-win-test3)
   provided the Windows RDNA 1 Test3 base at commit `9b83c4d`.

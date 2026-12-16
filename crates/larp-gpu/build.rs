@@ -12,7 +12,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    ambient_shaders();
+    internal_shaders();
     cc::Build::new()
         .cpp(true)
         .std("c++17")
@@ -23,9 +23,9 @@ fn main() {
         .compile("larp_d3d12ma");
 }
 
-/// The ambient pass can use the same DXC as the application's replacements.
+/// The internal passes can use the same DXC as the application's replacements.
 /// A build without it uses the system HLSL compiler at runtime instead.
-fn ambient_shaders() {
+fn internal_shaders() {
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -36,18 +36,33 @@ fn ambient_shaders() {
         println!("cargo:rerun-if-changed={}", std::path::Path::new(&compiler).display());
     }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo output directory"));
-    for shader in ["ambient-average", "ambient-fill"] {
+    for (shader, profile, entry) in [
+        ("ambient-average", "cs_6_0", "main"),
+        ("ambient-fill", "cs_6_0", "main"),
+        ("ambient-material", "cs_6_0", "main"),
+        ("detile", "cs_6_0", "main"),
+        ("mesh-prepare", "cs_6_0", "main"),
+        ("mesh-run", "cs_6_0", "main"),
+        ("mesh-regions", "cs_6_0", "main"),
+        ("planes", "vs_6_0", "corner"),
+        ("planes", "ps_6_0", "texel"),
+    ] {
         let source = format!("shaders/{shader}.hlsl");
         println!("cargo:rerun-if-changed={source}");
-        let dxil = out.join(format!("{shader}.dxil"));
-        match Command::new(&compiler).args(["-T", "cs_6_0", "-E", "main", "-Qstrip_debug", "-Qstrip_reflect", "-Fo"])
+        let suffix = if entry == "main" { String::new() } else { format!("-{entry}") };
+        let dxil = out.join(format!("{shader}{suffix}.dxil"));
+        let mut dxc = Command::new(&compiler);
+        if shader.starts_with("mesh-") {
+            dxc.arg("-DRDNA1=1");
+        }
+        match dxc.args(["-T", profile, "-E", entry, "-Qstrip_debug", "-Qstrip_reflect", "-Fo"])
             .arg(&dxil).arg(&source).status()
         {
             Ok(status) if status.success() => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::write(dxil, []).expect("mark the ambient shader for runtime compilation");
+                std::fs::write(dxil, []).expect("mark the compute shader for runtime compilation");
             }
-            other => panic!("could not compile {source}: {other:?}"),
+            other => panic!("could not compile {source} {entry}: {other:?}"),
         }
     }
 }

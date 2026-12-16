@@ -138,3 +138,29 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     let (made, ..) = run(false, &[Outcome::PassedOver]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
 }
+
+#[test]
+fn haze_filter_never_drops_producers_or_depth_writers() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let mut g = GraphicsState::default();
+    g.targets.NumRenderTargets = 1;
+    g.targets.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    g.depth.DepthEnable = false.into();
+    assert!(!g.colour_overlay());
+    g.blend.RenderTarget[0].BlendEnable = true.into();
+    assert!(!g.colour_overlay());
+    g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+    assert!(g.colour_overlay());
+    g.targets.NumRenderTargets = 2;
+    assert!(!g.colour_overlay());
+    g.targets.NumRenderTargets = 1;
+    g.depth.DepthEnable = true.into();
+    g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    assert!(!g.colour_overlay());
+    g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    assert!(g.colour_overlay());
+    g.depth.StencilEnable = true.into();
+    g.depth.StencilWriteMask = 1;
+    assert!(!g.colour_overlay());
+}

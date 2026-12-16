@@ -162,6 +162,21 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Allow optional haze suppression only on single-target composites
+    /// that preserve the destination. A producer or depth/stencil writer
+    /// must still run, even when it shares the same pixel shader.
+    pub(super) fn colour_overlay(&self) -> bool {
+        let rt = &self.blend.RenderTarget[0];
+        self.targets.NumRenderTargets == 1
+            && !integer_format(self.targets.RTFormats[0])
+            && rt.BlendEnable.as_bool()
+            && rt.BlendOp == D3D12_BLEND_OP_ADD
+            && rt.DestBlend != D3D12_BLEND_ZERO
+            && !rt.LogicOpEnable.as_bool()
+            && (!self.depth.DepthEnable.as_bool() || self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO)
+            && (!self.depth.StencilEnable.as_bool() || self.depth.StencilWriteMask == 0)
+    }
+
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen
@@ -378,6 +393,7 @@ const QUADS: i32 = 32;
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    pub(crate) lighting_role: crate::ambient::Role,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -430,6 +446,8 @@ pub(crate) struct Plan {
 
 /// One table of a [`Plan`].
 pub(crate) struct TablePlan {
+    /// The one exposure-constants table eligible for a stage-local view.
+    pub(crate) exposure: bool,
     pub(crate) slot: u8,
     /// Its used-resource entries.
     pub(crate) used: Vec<larp_shader::UsedResource>,
@@ -459,7 +477,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    fn of(t: &Translated, exposure: bool) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -506,6 +524,8 @@ impl Plan {
                 halves.sort_unstable();
                 halves.dedup();
                 TablePlan {
+                    exposure: exposure && named.get(crate::ambient::exposure::ENTRY)
+                        == Some(&Some(larp_shader::ResourceType::Cbv)),
                     slot,
                     used,
                     named,
@@ -1119,6 +1139,7 @@ fn stage_bindings(
     let t = &translated.host;
     let mut stage = Stage {
         shader: shader.clone(),
+        lighting_role: crate::ambient::Role::of(&shader.hash),
         user_data: None,
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
@@ -1130,7 +1151,7 @@ fn stage_bindings(
         emu: translated.host.mesh_emu.is_some(),
         io: false,
         own: None,
-        plan: Plan::of(translated),
+        plan: Plan::of(translated, crate::ambient::exposure::matches(shader.stage, &shader.hash)),
     };
     let dwords = t.user_data_dwords();
     if dwords > 0 {

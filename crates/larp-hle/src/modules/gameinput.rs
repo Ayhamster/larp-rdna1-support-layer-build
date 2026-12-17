@@ -542,6 +542,14 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
     let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
+    if crate::world::enabled() {
+        const CHORD: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | RIGHT_STICK;
+        let open_pad = pads.iter().flatten().any(|pad| pad.buttons & CHORD == CHORD);
+        let f4 = raw_vks.contains(&0x73) && !raw_vks.iter().any(|k| matches!(k, 0x12 | 0xa4 | 0xa5));
+        if crate::world::input(held, open_pad || f4) {
+            return true;
+        }
+    }
     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());

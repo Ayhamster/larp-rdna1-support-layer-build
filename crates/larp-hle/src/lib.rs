@@ -41,6 +41,7 @@ pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
 pub mod weather;
+pub mod world;
 pub mod spatial_fallback;
 pub mod vehicle;
 

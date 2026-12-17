@@ -70,7 +70,7 @@ use larp_loader::callhook::{self, Regs};
 pub const DEFAULT_ON: bool = false;
 
 /// The retail build these offsets are for (1.0.2.1, the BLAKE3 of the exe).
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// How often the hook looks (the weather update runs far more often).
 const POLL: Duration = Duration::from_secs(3);
@@ -216,7 +216,7 @@ pub fn saved(container: &str) {
 /// yet.
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     // SAFETY: the caller's promise.
-    PLACED.store(unsafe { place(on(), blake3_hex, base, size) }, Relaxed);
+    PLACED.store(unsafe { place(on() || crate::world::enabled(), blake3_hex, base, size) }, Relaxed);
 }
 
 /// [`install`] with the option's value given; how the hook stands after
@@ -244,9 +244,12 @@ unsafe fn place(wanted: bool, blake3_hex: &str, base: usize, size: usize) -> u8 
     });
     match placed {
         Ok(()) => {
-            tracing::info!(
-                "weather fix: on for build 1.0.2.1 (expired weather holds, weather locks left behind, the season of the story's chapter); weather_fix = off or LARP_WEATHER_FIX=0 turns it off"
-            );
+            if crate::world::enabled() {
+                tracing::info!("World controls: live clock and weather available");
+            }
+            if on() {
+                tracing::info!("weather fix: on for build 1.0.2.1");
+            }
             PLACED_YES
         }
         Err(why) => {
@@ -663,11 +666,32 @@ unsafe fn at<T: Copy>(rva: usize) -> T {
 }
 
 unsafe extern "C" fn on_update(_regs: *mut Regs) {
-    if !on() {
+    let world = crate::world::enabled();
+    if !on() && !world {
         return;
     }
     // The update's own thread only; a second one would find it taken.
     let Ok(mut state) = STATE.try_lock() else { return };
+    if world {
+        // SAFETY: this is the checked weather update on the live title image.
+        // Use the title's lock for observation and for releasing our own hold.
+        let base = BASE.load(Relaxed);
+        unsafe {
+            locked(base, || {
+                let clock = at::<Clock>(CLOCK);
+                if !clock_valid(&clock) { return; }
+                let forced = at::<i32>(FORCED_TYPE);
+                let busy = at::<i32>(OVER_TYPE) >= 0 || at::<i32>(HOLD_UNTIL) != 0
+                    || at::<i32>(TRANSITION_FROM) != -1 || (forced < 0 && at::<u8>(FROZEN) != 0);
+                if crate::world::observe((clock.hour * 60 + clock.minute) as u16, forced, busy) {
+                    clear_locked(base);
+                    tracing::info!("World controls: released sunshine");
+                }
+            });
+        }
+    }
+    // The automatic season and weather repairs remain opt-in.
+    if !on() { return; }
     let now = Instant::now();
     if state.idle || state.next.is_some_and(|next| now < next) {
         return;
@@ -738,10 +762,7 @@ unsafe fn look(state: &mut State) {
         // SAFETY: the title's lock and its own release (first bytes
         // checked), on the thread of its weather update.
         unsafe {
-            locked(base, || {
-                let clear: unsafe extern "system" fn() = std::mem::transmute(base + CLEAR_FORCED);
-                clear();
-            });
+            locked(base, || clear_locked(base));
         }
         tracing::info!(%date, forced, frozen, why, "weather fix: let go of a weather lock a script left behind");
     }
@@ -777,6 +798,16 @@ unsafe fn look(state: &mut State) {
                 tracing::warn!("weather fix: the title did not take the season {name}; left as it is");
             }
         }
+    }
+}
+
+/// # Safety
+/// The image passed checks, on its weather thread with the title lock taken.
+unsafe fn clear_locked(base: usize) {
+    // SAFETY: the caller checked the address and holds the recursive lock.
+    unsafe {
+        let clear: unsafe extern "system" fn() = std::mem::transmute(base + CLEAR_FORCED);
+        clear();
     }
 }
 

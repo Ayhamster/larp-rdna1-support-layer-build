@@ -2,6 +2,9 @@
 //! route parts of `crates/victory-core/src/bench.rs`, GPL-3.0-or-later), which follows ViceHook
 //! (MIT, see `THIRD-PARTY.md`). Added here: the `spots` route and the beacon's `route` field.
 //!
+//! World Controls (LARP_ROUTE=world) shares the checked script tick, but
+//! stays in free roam and never runs the benchmark's setup or movement.
+//!
 //! The benchmark routes (`LARP_ROUTE=downtown|drive|spots`, see [`bench::Route`]): the player
 //! is taken along a fixed route by the game's own script natives. Downtown aims to show every
 //! run the same places; drive is experimental and its AI may choose different roads; spots
@@ -535,12 +538,7 @@ fn seat(ped: Entity, vehicle: Entity) -> Step<()> {
     .map(drop)
 }
 
-/// Noon, the clock stopped, and clear (`sunny`) weather held, for the
-/// same light on every run. SET_CLOCK_TIME and SET_WEATHER_TYPE are
-/// behaviour-checked in the NativeDB; PAUSE_CLOCK is corroborated.
-fn fix_time_and_weather() -> Step<()> {
-    call(SET_CLOCK_TIME, &[int(12), int(0), int(0), flag(false)])?;
-    call(PAUSE_CLOCK, &[flag(true), flag(false)])?;
+fn sunny() -> Step<()> {
     // instant, and held until CLEAR_WEATHER_TYPE_PERSIST
     call(
         SET_WEATHER_TYPE,
@@ -554,6 +552,40 @@ fn fix_time_and_weather() -> Step<()> {
             flag(false),
         ],
     )?;
+    Ok(())
+}
+
+fn world_step() -> Step<()> {
+    use larp_hle::world::{self, Command};
+    let Some(action) = world::next(controllable()) else {
+        return Ok(());
+    };
+    let valid = player()?.valid();
+    if valid {
+        match action {
+            Command::Time(m) => {
+                let minutes = i32::from(m % 1440);
+                call(SET_CLOCK_TIME, &[int(minutes / 60), int(minutes % 60), int(0), flag(false)])?;
+            }
+            Command::Pause(hold) => {
+                call(PAUSE_CLOCK, &[flag(hold), flag(false)])?;
+            }
+            Command::Sunny => sunny()?,
+            // Handled on the weather update thread, only for a hold we observed.
+            Command::Natural => (),
+        }
+    }
+    world::finished(action, valid);
+    Ok(())
+}
+
+/// Noon, the clock stopped, and clear (`sunny`) weather held, for the
+/// same light on every run. SET_CLOCK_TIME and SET_WEATHER_TYPE are
+/// behaviour-checked in the NativeDB; PAUSE_CLOCK is corroborated.
+fn fix_time_and_weather() -> Step<()> {
+    call(SET_CLOCK_TIME, &[int(12), int(0), int(0), flag(false)])?;
+    call(PAUSE_CLOCK, &[flag(true), flag(false)])?;
+    sunny()?;
     // No police: a chase (the flight and the spawned car can draw one) would
     // make every run different.
     call(SET_MAX_WANTED_LEVEL, &[int(0)])?;
@@ -989,7 +1021,10 @@ impl Driver {
         let phase = std::mem::replace(&mut self.phase, Phase::Stopped);
         self.phase = match phase {
             Phase::WaitPlayer => {
-                if self.route == Route::Watch {
+                if self.route == Route::World {
+                    world_step()?;
+                    Phase::WaitPlayer
+                } else if self.route == Route::Watch {
                     Phase::WaitPlayer
                 } else if bench::go_given() && controllable() && player()?.valid() {
                     tracing::info!(
@@ -1157,6 +1192,9 @@ impl Driver {
     }
 
     fn setup(&mut self) -> Step<Phase> {
+        if matches!(self.route, Route::Watch | Route::World) {
+            return Ok(Phase::WaitPlayer);
+        }
         if bench::route_state() != RouteState::Pending {
             return Err(RouteError::Failed(
                 "the benchmark route state changed before setup".into(),
@@ -1191,7 +1229,7 @@ impl Driver {
                 Phase::DriveGround(Instant::now())
             }
             Route::Spots => go_to_spot(0)?,
-            Route::Watch => Phase::WaitPlayer,
+            Route::Watch | Route::World => Phase::WaitPlayer,
         })
     }
 }
@@ -1590,6 +1628,7 @@ fn track(frame: i64, phase: &Phase) {
 /// benchmark continues as a normal one.
 fn stop(e: &RouteError) {
     if !DONE.swap(true, Ordering::Relaxed) {
+        larp_hle::world::failed();
         tracing::warn!("bench route: stopped: {e}");
         let setup = SETUP_BEGAN.load(Ordering::Relaxed);
         match bench::route_state() {
@@ -1666,7 +1705,7 @@ fn image_size(base: usize) -> Option<usize> {
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs
 /// yet.
-pub unsafe fn apply_asked(base: usize) {
+pub unsafe fn apply_asked(base: usize, hash: &str) {
     let Some(asked) = std::env::var("LARP_ROUTE")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -1678,8 +1717,11 @@ pub unsafe fn apply_asked(base: usize) {
         bench::set_route_state(RouteState::Failed);
     };
     let Some(route) = bench::route() else {
-        return give_up("not a route (downtown, drive or spots)");
+        return give_up("unknown route (world, watch, downtown, drive or spots)");
     };
+    if route == Route::World && !hash.eq_ignore_ascii_case(larp_hle::weather::RETAIL_BUILD) {
+        return give_up("World controls require game build 1.0.2.1");
+    }
     if route == Route::Spots
         && let Err(why) = bench::load_spots()
     {
@@ -1761,6 +1803,9 @@ pub unsafe fn apply_asked(base: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len());
     }
+    if route == Route::World {
+        larp_hle::world::enable();
+    }
     tracing::info!(
         route = route.name(),
         natives = ALL.len(),
@@ -1791,6 +1836,8 @@ mod bench {
         Spots,
         /// `watch`: changes nothing; reports the control gate in the beacon.
         Watch,
+        /// Manual time and sky controls. Never enter benchmark setup.
+        World,
     }
 
     impl Route {
@@ -1801,6 +1848,7 @@ mod bench {
                 "drive" => Some(Route::Drive),
                 "spots" => Some(Route::Spots),
                 "watch" => Some(Route::Watch),
+                "world" => Some(Route::World),
                 _ => None,
             }
         }
@@ -1812,6 +1860,7 @@ mod bench {
                 Route::Drive => "drive",
                 Route::Spots => "spots",
                 Route::Watch => "watch",
+                Route::World => "world",
             }
         }
     }
@@ -2113,6 +2162,16 @@ pub fn beacon_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_never_runs_the_benchmark_setup() {
+        let route = Route::parse("world").unwrap();
+        assert_eq!(route, Route::World);
+        assert_eq!(route.name(), "world");
+        let mut driver = Driver::new(route);
+        assert!(matches!(driver.setup(), Ok(Phase::WaitPlayer)));
+        assert!(!driver.started);
+    }
 
     #[test]
     fn vectors_take_two_cells() {

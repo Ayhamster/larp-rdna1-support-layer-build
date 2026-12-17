@@ -1,42 +1,55 @@
-# RDNA 1 Relight for Windows 11
+# RDNA 1 Relight with World Controls
 
-[Download Relight for Windows x64](https://github.com/Ayhamster/larp-rdna1-support-layer-build/releases/download/v1.3.2-rdna1-relight/Larp-RDNA1-Relight-Win11-x64.zip)
+[Download the Windows 11 x64 prerelease](https://github.com/Ayhamster/larp-rdna1-support-layer-build/releases/download/v1.3.3-rdna1-world/Larp-RDNA1-World-Controls-Win11-x64.zip) · [Previous Relight build](https://github.com/Ayhamster/larp-rdna1-support-layer-build/releases/tag/v1.3.2-rdna1-relight)
 
-This experimental compatibility layer targets AMD Radeon RX 5000 cards
-without hardware ray tracing. The single Series S launcher uses Relight by
-default. It adds indirect light using surface colours and limits excess
-blue haze in dark areas.
+This experimental compatibility layer targets Radeon RX 5000 cards without
+hardware ray tracing. It uses surface colours to add indirect light and
+limits excess blue haze in dark areas. World Controls lets you revisit the
+same lighting conditions in free roam.
 
 ## Install and play
 
-1. Extract the entire Windows ZIP into a new, writable folder on an SSD.
-2. Open `Larp-RDNA1-Relight` and double-click **`series-s.cmd`**.
-3. When prompted, enter the folder containing your own
-   `game_scarlett_master.exe`. The launcher remembers the folder.
-4. Allow time for the first pipeline compilation. Keep the `cache` folder
-   between launches. Your settings and progress stay in `data`.
+1. Extract the complete Windows ZIP into a new writable folder on an SSD.
+2. Open `Larp-RDNA1-World-Controls` and run **`series-s.cmd`**.
+3. Enter the folder containing your own `game_scarlett_master.exe`. The
+   launcher remembers this folder. Keep the `cache` directory between runs.
+4. Wait for free roam and close the F10 settings menu before pressing **F4**.
 
-The ZIP contains the compatibility layer, runtime libraries and shader
-replacements. You supply your own game files. Use a fresh folder to keep
-older launchers and settings separate.
+The ZIP contains the compatibility software, runtime libraries and shader
+replacements. Supply your own game files. Local settings and progress stay
+in `data`. Use a separate save slot for testing as the game may save changes
+to time and weather.
+
+## World Controls
+
+| Input | Open | Select and adjust | Apply | Close |
+| --- | --- | --- | --- | --- |
+| Keyboard | F4 | Arrows | Enter | Esc |
+| Xbox | LB + RB + right stick click | D-pad | A | B |
+| PlayStation | L1 + R1 + R3 | D-pad | Cross | Circle |
+
+Choose a preset or set the hour and minute. Confirm **Clock** to freeze
+or resume time while gameplay continues. **Weather** can request sunshine
+and release the menu's own hold. The game can take control during a
+transition. Resume time and restore automatic weather before starting a mission.
+
+The controls require game build **1.0.2.1**. Set `world_controls = off`
+in `rdna1.ini` or use `series-s.cmd -NoWorld` to skip them.
+[Controls and troubleshooting](docs/rdna1-relight.md#world-controls)
 
 ## Settings and known limits
 
-- Start with FSR Balanced. Set `upscaler_scale` in `rdna1.ini` to
-  `quality` or `performance` if needed. Adjust frame generation in
-  **F10 → Picture**.
-- The default cap is 60 FPS. Change the cap or automatic streaming budget
-  in `options.ini` with the application closed.
-- Some sunlit walls still show grainy shadow edges. Demanding scenes can
-  fall below 20 rendered FPS. Generated frames are counted separately.
-  A full playthrough and long sessions remain unverified.
-- Press **Ctrl+F3** for a 60-second frame test. After exiting, see
-  `logs/frame-times.csv` and `logs/lighting.csv`.
-  [How to read the reports](docs/rdna1-relight.md)
-
-The reference PC runs Windows 11 26H2 with an RX 5700 XT (8 GB),
-a Ryzen 5 3600, 16 GB DDR4-3200 and an NVMe SSD. Windows 10 has reported
-issues. Linux is untested for this build.
+- The defaults are FSR Balanced and FSR 2x frame generation. Set
+  `frame_generation = game` in `rdna1.ini` to use F10 settings, or use
+  `series-s.cmd -NoFG` to disable generation for one run.
+- The default cap is 60 FPS. Edit `options.ini` while the program is closed
+  to change the cap or streaming budget.
+- Sunlit shadow edges can look grainy. Demanding scenes may fall below
+  20 rendered FPS. Generated frames are counted separately.
+- This is a test release for Windows 11 and the RX 5700 XT. The new menu
+  has been tested with automated checks, but still needs in-game verification.
+- Ctrl+F3 starts a 60-second frame test. After exiting, see the CSV files
+  in `logs`. [Reading the reports](docs/rdna1-relight.md#check-a-scene)
 
 ## Build from source
 

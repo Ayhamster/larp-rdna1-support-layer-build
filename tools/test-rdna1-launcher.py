@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1] / "release/windows-rdna1"
 PWSH = os.environ.get("PWSH", "pwsh")
 ENV = dict(os.environ, LARP_FOG_VOLUMES="1", LARP_FRAME_GENERATION="4x",
            LARP_MESH_FAST="1", LARP_FSR_AUTO_EXPOSURE="1", LARP_EXPOSURE="1",
-           LARP_RDNA1_LIGHTING="interior", LARP_RDNA1_PERF="reference")
+           LARP_ROUTE="drive", LARP_FRAME_GENERATOR="dlss", LARP_RDNA1_LIGHTING="interior", LARP_RDNA1_PERF="reference")
 
 STAND_IN = """#!/bin/sh
 env | sort | sed -n '/^LARP_/p'
@@ -52,6 +52,9 @@ def test(temp):
     log = logs / "play.log"
     defaults = settings.read_text()
     assert [p.relative_to(base).as_posix() for p in base.rglob("*.cmd")] == ["series-s.cmd"]
+    # The build title can name World Controls even when the menu is disabled.
+    if not (base / "BUILD.txt").exists():
+        (base / "BUILD.txt").write_text("RDNA 1 with World Controls")
     cmd = (base / "series-s.cmd").read_text()
     assert r'"%~dp0bin\launch.ps1" %*' in cmd and "exit /b %result%" in cmd
 
@@ -66,7 +69,7 @@ def test(temp):
         with path.open(encoding="utf-8-sig", newline="") as src:
             return list(csv.DictReader(src))
 
-    def verify(scale="balanced", cap=60, budget="default", intro=False):
+    def verify(scale="balanced", cap=60, budget="default", intro=False, world=True, fg="2x"):
         text = log.read_text(encoding="utf-8-sig")
         expected = {
             "ALLOW_NO_RT": "1", "RT_FALLBACK": "no-bvh", "LOG": "info", "KEPT_MIPS_MB": "64",
@@ -78,6 +81,13 @@ def test(temp):
             "DLSS_PATH": str(base / "bin/dlss"), "FSR_PATH": str(base / "bin/fsr"),
             "DS_TRIGGERS": "1", "PROMPTS": "auto", "TRAINER": "1"
         }
+        if world:
+            expected["ROUTE"] = "world"
+        if fg == "2x":
+            expected["FRAME_GENERATOR"] = "fsr"
+        if fg != "game":
+            expected["FRAME_GENERATION"] = fg
+        profile = "world" if world else "relight"
         env = dict(line[5:].split("=", 1) for line in text.splitlines() if line.startswith("LARP_"))
         assert env == expected, (env, expected)
         args = ["run", str(title), "--execute", "--console", "series-s"]
@@ -87,17 +97,17 @@ def test(temp):
         if not intro:
             args += ["-skipToIIS"]
         assert text[text.index("run\n"):].splitlines()[:len(args)] == args, text
-        assert f"RDNA1 profile=relight lighting=relight fog=thin-haze performance=balanced mesh=standard scale={scale}" in text
+        assert f"RDNA1 profile={profile} lighting=relight fog=thin-haze performance=balanced mesh=standard scale={scale}" in text
         return text
 
     output = run(reply=f'"{game}"\n', measure=True)
-    assert "Enter the folder containing" in output and "Profile relight" in output
+    assert "Enter the folder containing" in output and "Profile world" in output and "World Controls   F4" in output
     first = verify()
     assert (base / "data").is_dir() and (base / "cache").is_dir()
     assert list(base.glob("data*")) == [base / "data"]
     assert "--stream-budget" not in first
     samples = rows(table)
-    assert len(samples) == 2 and samples[0]["Profile"] == "relight"
+    assert len(samples) == 2 and samples[0]["Profile"] == "world"
     assert samples[0]["FPS"] == "49.72" and samples[0]["Low1"] == "31.91"
     assert samples[0]["HazeHits"] == "840" and samples[0]["GPUDetileMiB"] == "32.00"
     assert samples[1]["Gen"] == "FSR-2x" and samples[1]["ExposureEV"] == "-0.50"
@@ -124,10 +134,16 @@ def test(temp):
     assert not leftover.exists()
     assert rows(table)[-1]["ExitCode"] == "17" and rows(light)[-1]["Exit"] == "17"
     assert rows(table)[-1]["Cap"] == "40" and rows(table)[-1]["StreamMB"] == "2450"
-    for path in (light, table):
+    intervals = logs / "relight-trace.csv"
+    perf = logs / "performance.csv"
+    assert rows(intervals)[-1]["Lit"] == "103"
+    assert rows(perf)[-1]["GenerationSetting"] == "2x"
+    assert rows(perf)[-1]["Scale"] == "quality"
+    for path in (light, table, intervals, perf):
         for sensitive in (str(base), str(game), "/private/sentinel"):
             assert sensitive not in path.read_text()
-    for field, path in (("frame_rate", ini), ("stream_budget", ini), ("upscaler_scale", settings)):
+    for field, path in (("frame_rate", ini), ("stream_budget", ini), ("upscaler_scale", settings),
+                        ("world_controls", settings), ("frame_generation", settings)):
         ini.write_text("")
         settings.write_text(defaults)
         path.write_text(f"{field}=bad\n")
@@ -139,6 +155,19 @@ def test(temp):
     verify()
     assert marker.read_bytes() == b"unchanged"
     assert len(rows(light)) == 3 and len(rows(table)) == 4
+    fallback = run("-NoWorld", "-NoFG")
+    assert "World Controls   F4" not in fallback and "Profile relight" in fallback
+    verify(world=False, fg="off")
+    assert rows(light)[-1]["Profile"] == "relight"
+    settings.write_text("world_controls=off\nframe_generation=game\n")
+    run()
+    verify(world=False, fg="game")
+    settings.write_text("world_controls=on\nframe_generation=off\n")
+    run()
+    verify(fg="off")
+    assert list(base.glob("data*")) == [base / "data"]
+    assert marker.read_bytes() == b"unchanged"
+    assert len(rows(perf)) == 6
     exe.rename(exe.with_suffix(".old"))
     assert "Missing bin/larp.exe" in run(expect=1)
     print("Option handling, default fallback, log rotation, CSV privacy and exit codes passed")

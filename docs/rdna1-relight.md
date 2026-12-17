@@ -1,8 +1,34 @@
 # Relight on the RX 5700 XT
 
-Run `series-s.cmd`. The console should show **Profile relight**. Relight
-uses FSR Balanced by default, standard mesh handling and an automatic
-streaming budget. Frame generation remains a separate setting.
+Run `series-s.cmd` for FSR Balanced, FSR 2x frame generation, standard mesh
+handling and automatic streaming. The launcher shows **Profile world** by
+default or **Profile relight** when World Controls is disabled.
+
+## World Controls
+
+Use this menu in offline free roam on build 1.0.2.1. The game continues
+running while the panel is open. Give the camera five seconds to settle
+after a loading screen or player switch. Close F10 and press F4, or hold
+both controller bumpers and click the right stick.
+
+- Move up and down to select a row, then left and right to adjust it.
+  Confirm with Enter or the bottom face button. Esc or the right face
+  button closes the panel. Simply opening the panel changes nothing.
+- The small time is the live reading, when available. The large time is
+  the selection. Presets span midnight, dawn, morning, noon, afternoon,
+  golden hour, sunset, dusk and night. They use fixed times. For a custom
+  time, adjust Hour and Minute and confirm from either row.
+- Clock freezes or resumes the day. Weather can request sunshine and
+  restore automatic weather. The latter releases the current menu hold.
+  A scripted transition can make weather controls unavailable.
+- To compare scenes, set Noon and then confirm Freeze on the Clock row.
+  Resume time and restore automatic weather before saving or loading.
+  The game may autosave world changes. Use a separate save slot.
+
+If the menu never opens, check `logs/play.log` for `World controls enabled`
+or a message explaining why the game build or script checks failed.
+For a one-run fallback use `series-s.cmd -NoWorld`. To keep this setting,
+change `world_controls` to `off` in `rdna1.ini` with the application closed.
 
 ## Check a scene
 
@@ -18,6 +44,9 @@ streaming budget. Frame generation remains a separate setting.
    `Over50ms` counts frames slower than a 20 FPS frame budget.
 4. `logs/lighting.csv` records lighting counters on exit even without a
    timing test. Check a screenshot or short clip alongside the counters.
+5. `logs/performance.csv` summarises samples with at least 5,000 draws per
+   frame. `logs/relight-trace.csv` contains interval counts for the most recent
+   session. A zero in Reduced alone cannot establish a haze failure.
 
 ## How the lighting works
 
